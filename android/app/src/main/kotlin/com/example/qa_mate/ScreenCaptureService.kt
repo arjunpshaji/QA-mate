@@ -1,5 +1,6 @@
 package com.example.qa_mate
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -15,20 +17,23 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import android.util.DisplayMetrics
-import android.view.WindowManager
+import android.os.Looper
+import androidx.core.content.ContextCompat
 import java.io.File
-import java.io.IOException
 
 class ScreenCaptureService : Service() {
 
     private val binder = LocalBinder()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var mediaRecorder: MediaRecorder? = null
     private var currentOutputPath: String? = null
     private var isRecording = false
+    private var isStopping = false
 
     inner class LocalBinder : Binder() {
         fun getService(): ScreenCaptureService = this@ScreenCaptureService
@@ -46,7 +51,7 @@ class ScreenCaptureService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isRecording) {
             try {
                 mediaRecorder?.pause()
-                updateNotification("Screen Recording Paused", "qa_mate capture is currently paused")
+                updateNotification("Screen Recording Paused", "QA Mate capture is currently paused")
                 return true
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -59,7 +64,7 @@ class ScreenCaptureService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isRecording) {
             try {
                 mediaRecorder?.resume()
-                updateNotification("Screen Recording Active", "qa_mate is currently capturing your screen")
+                updateNotification("Screen Recording Active", "QA Mate is currently capturing your screen")
                 return true
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -80,6 +85,7 @@ class ScreenCaptureService : Service() {
             val notificationBuilder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this, CHANNEL_ID)
             } else {
+                @Suppress("DEPRECATION")
                 Notification.Builder(this)
             }
             val notification = notificationBuilder
@@ -95,10 +101,8 @@ class ScreenCaptureService : Service() {
     }
 
     fun stopRecordingAndCleanup(): String? {
+        isStopping = true
         val path = stopRecordingInternal()
-        // Give the OS a brief moment to flush the MP4 moov atom to disk
-        // before we destroy the foreground service context.
-        try { Thread.sleep(150) } catch (_: InterruptedException) {}
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {}
@@ -110,27 +114,47 @@ class ScreenCaptureService : Service() {
         val action = intent?.action
         if (action == ACTION_START) {
             val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+            @Suppress("DEPRECATION")
             val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
             val outputPath = intent.getStringExtra(EXTRA_OUTPUT_PATH)
             val width = intent.getIntExtra(EXTRA_WIDTH, 720)
             val height = intent.getIntExtra(EXTRA_HEIGHT, 1280)
             val density = intent.getIntExtra(EXTRA_DENSITY, 1)
+            val fps = intent.getIntExtra(EXTRA_FPS, 30)
+            val bitrateBps = intent.getIntExtra(EXTRA_BITRATE, 6 * 1024 * 1024)
+            val enableMic = intent.getBooleanExtra(EXTRA_ENABLE_MIC, true)
 
-            startForegroundNotification()
+            val micGranted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val useMic = enableMic && micGranted
+
+            startForegroundNotification(useMic)
 
             if (resultData != null && outputPath != null) {
-                startRecording(resultCode, resultData, outputPath, width, height, density)
+                startRecording(
+                    resultCode = resultCode,
+                    resultData = resultData,
+                    outputPath = outputPath,
+                    width = width,
+                    height = height,
+                    density = density,
+                    fps = fps,
+                    bitrateBps = bitrateBps,
+                    useMic = useMic,
+                )
+            } else {
+                notifyStartFailed("Missing MediaProjection result or output path")
             }
         } else if (action == ACTION_STOP) {
-            stopRecordingInternal()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopRecordingAndCleanup()
         }
 
         return START_NOT_STICKY
     }
 
-    private fun startForegroundNotification() {
+    private fun startForegroundNotification(includeMicrophoneType: Boolean) {
         val notificationIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this,
@@ -142,18 +166,26 @@ class ScreenCaptureService : Service() {
         val notificationBuilder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
+            @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
 
         val notification = notificationBuilder
             .setContentTitle("Screen Recording Active")
-            .setContentText("qa_mate is currently capturing your screen")
+            .setContentText("QA Mate is currently capturing your screen")
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && includeMicrophoneType) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -170,9 +202,13 @@ class ScreenCaptureService : Service() {
         outputPath: String,
         width: Int,
         height: Int,
-        density: Int
+        density: Int,
+        fps: Int,
+        bitrateBps: Int,
+        useMic: Boolean
     ) {
         try {
+            isStopping = false
             currentOutputPath = outputPath
             val file = File(outputPath)
             file.parentFile?.mkdirs()
@@ -180,20 +216,39 @@ class ScreenCaptureService : Service() {
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
 
-            // Register callback so we know if the projection is stopped externally
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                mediaProjection?.registerCallback(object : MediaProjection.Callback() {
-                    override fun onStop() {
-                        stopRecordingInternal()
+            // Register callback on all API 21+ versions to detect external projection revocation.
+            val cb = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (!isStopping && isRecording) {
+                        isStopping = true
+                        val savedPath = stopRecordingInternal()
+                        try {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        } catch (_: Exception) {}
+                        stopSelf()
+                        mainHandler.post {
+                            externalStopListener?.invoke(savedPath)
+                        }
                     }
-                }, null)
+                }
+            }
+            projectionCallback = cb
+            mediaProjection?.registerCallback(cb, mainHandler)
+
+            // Prepare recorder (with audio fallback to video-only if audio init fails)
+            try {
+                initRecorder(outputPath, width, height, fps, bitrateBps, useMic)
+            } catch (micErr: Exception) {
+                if (useMic) {
+                    micErr.printStackTrace()
+                    mediaRecorder?.release()
+                    mediaRecorder = null
+                    initRecorder(outputPath, width, height, fps, bitrateBps, false)
+                } else {
+                    throw micErr
+                }
             }
 
-            // Step 1: prepare the recorder (this makes .surface available)
-            initRecorder(outputPath, width, height)
-
-            // Step 2: create the VirtualDisplay using the recorder's input surface
-            //         This MUST happen before start() so frames go to the recorder.
             virtualDisplay = mediaProjection?.createVirtualDisplay(
                 "ScreenCaptureService",
                 width,
@@ -205,16 +260,38 @@ class ScreenCaptureService : Service() {
                 null
             )
 
-            // Step 3: start encoding – only after the virtual display is wired up
             mediaRecorder?.start()
             isRecording = true
+            mainHandler.post {
+                startResultListener?.invoke(true, null)
+                startResultListener = null
+            }
         } catch (e: Exception) {
             e.printStackTrace()
-            stopRecordingInternal()
+            notifyStartFailed(e.message ?: "Failed to initialize native screen recorder")
         }
     }
 
-    private fun initRecorder(outputPath: String, width: Int, height: Int) {
+    private fun notifyStartFailed(reason: String) {
+        stopRecordingInternal()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
+        stopSelf()
+        mainHandler.post {
+            startResultListener?.invoke(false, reason)
+            startResultListener = null
+        }
+    }
+
+    private fun initRecorder(
+        outputPath: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        useMic: Boolean
+    ) {
         mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(this)
         } else {
@@ -223,12 +300,20 @@ class ScreenCaptureService : Service() {
         }
 
         mediaRecorder?.apply {
+            if (useMic) {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+            }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            if (useMic) {
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(128_000)
+                setAudioSamplingRate(44_100)
+            }
             setVideoSize(width, height)
-            setVideoFrameRate(30)
-            setVideoEncodingBitRate(3 * 1024 * 1024)
+            setVideoFrameRate(fps)
+            setVideoEncodingBitRate(bitrateBps)
             setOutputFile(outputPath)
             prepare()
         }
@@ -244,13 +329,21 @@ class ScreenCaptureService : Service() {
         } catch (e: Exception) {
             e.printStackTrace()
         } finally {
-            mediaRecorder?.release()
+            try {
+                mediaRecorder?.release()
+            } catch (_: Exception) {}
             mediaRecorder = null
 
-            virtualDisplay?.release()
+            try {
+                virtualDisplay?.release()
+            } catch (_: Exception) {}
             virtualDisplay = null
 
-            mediaProjection?.stop()
+            try {
+                projectionCallback?.let { mediaProjection?.unregisterCallback(it) }
+                mediaProjection?.stop()
+            } catch (_: Exception) {}
+            projectionCallback = null
             mediaProjection = null
 
             isRecording = false
@@ -284,6 +377,9 @@ class ScreenCaptureService : Service() {
         var instance: ScreenCaptureService? = null
             private set
 
+        var startResultListener: ((Boolean, String?) -> Unit)? = null
+        var externalStopListener: ((String?) -> Unit)? = null
+
         const val CHANNEL_ID = "qa_mate_screen_recording_channel"
         const val NOTIFICATION_ID = 1001
 
@@ -296,5 +392,8 @@ class ScreenCaptureService : Service() {
         const val EXTRA_WIDTH = "extra_width"
         const val EXTRA_HEIGHT = "extra_height"
         const val EXTRA_DENSITY = "extra_density"
+        const val EXTRA_FPS = "extra_fps"
+        const val EXTRA_BITRATE = "extra_bitrate"
+        const val EXTRA_ENABLE_MIC = "extra_enable_mic"
     }
 }

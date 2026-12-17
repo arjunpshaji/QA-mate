@@ -55,6 +55,9 @@ class VideoPreviewPlayerState extends State<VideoPreviewPlayer>
   Timer? _simulatedTimer;
   Duration _simulatedPosition = Duration.zero;
   bool _simulatedIsPlaying = false;
+  double _playbackSpeed = 1.0;
+
+  double get playbackSpeed => _playbackSpeed;
 
   // --- Control-icon animation ---
   late AnimationController _playIconAnim;
@@ -247,6 +250,14 @@ class VideoPreviewPlayerState extends State<VideoPreviewPlayer>
   }
 
   // ── public API ───────────────────────────────────────────────────────────
+  Future<void> setPlaybackSpeed(double speed) async {
+    _playbackSpeed = speed.clamp(0.5, 3.0);
+    if (_isInitialized && _controller != null) {
+      await _controller!.setPlaybackSpeed(_playbackSpeed);
+    }
+    if (mounted) setState(() {});
+  }
+
   Future<void> seekTo(Duration target) async {
     if (_isInitialized && _controller != null) {
       _isSeeking = true;
@@ -333,7 +344,8 @@ class VideoPreviewPlayerState extends State<VideoPreviewPlayer>
       _simulatedTimer?.cancel();
       _simulatedTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
         if (!mounted) return;
-        final next = _simulatedPosition.inMilliseconds + 100;
+        final stepMs = (100 * _playbackSpeed).round();
+        final next = _simulatedPosition.inMilliseconds + stepMs;
         setState(() {
           _simulatedPosition = next >= end.inMilliseconds
               ? start

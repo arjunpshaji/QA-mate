@@ -217,6 +217,65 @@ class SettingsScreen extends StatelessWidget {
                         onChanged: (val) => provider.setBitrate(val.toInt()),
                       ),
                     ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 14),
+                      child: Divider(color: AppTheme.border, height: 1),
+                    ),
+
+                    // Countdown
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Countdown',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                          ),
+                        ),
+                        Row(
+                          children: [0, 3, 5].map((sec) {
+                            final isSelected = provider.countdownSeconds == sec;
+                            return Padding(
+                              padding: const EdgeInsets.only(left: 6),
+                              child: GestureDetector(
+                                onTap: () => provider.setCountdownSeconds(sec),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 7,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isSelected
+                                        ? AppTheme.primary
+                                        : AppTheme.surfaceLight,
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(
+                                      color: isSelected
+                                          ? AppTheme.primaryLight
+                                          : Colors.transparent,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    sec == 0 ? 'Off' : '${sec}s',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: isSelected
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: isSelected
+                                          ? Colors.white
+                                          : AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ),

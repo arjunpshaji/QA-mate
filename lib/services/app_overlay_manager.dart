@@ -137,6 +137,7 @@ class AppOverlayManager {
     required bool isAudioEnabled,
     required bool isTouchesEnabled,
     String? status,
+    int markerCount = 0,
   }) {
     final update = OverlayStateUpdate(
       elapsedSeconds: elapsedSeconds,
@@ -144,6 +145,7 @@ class AppOverlayManager {
       isAudioEnabled: isAudioEnabled,
       isTouchesEnabled: isTouchesEnabled,
       status: status ?? 'recording',
+      markerCount: markerCount,
     );
     sendUpdate(update);
   }

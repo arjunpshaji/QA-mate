@@ -19,8 +19,13 @@ class AppThumbnailService implements ThumbnailService {
         return null;
       }
 
-      final tempDir = await getTemporaryDirectory();
-      final thumbDir = Directory('${tempDir.path}/thumbnails');
+      Directory baseDir;
+      try {
+        baseDir = await getApplicationDocumentsDirectory();
+      } catch (_) {
+        baseDir = await getTemporaryDirectory();
+      }
+      final thumbDir = Directory('${baseDir.path}/thumbnails');
       if (!await thumbDir.exists()) {
         await thumbDir.create(recursive: true);
       }
@@ -44,6 +49,8 @@ class AppThumbnailService implements ThumbnailService {
         } catch (e) {
           debugPrint('Native thumbnail extraction error: $e');
         }
+        // Do not upload a 1x1 dummy JPEG if native extraction failed on device
+        return null;
       }
 
       // Fallback: write a minimal valid JPEG file for testing/desktop

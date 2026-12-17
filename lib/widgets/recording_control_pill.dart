@@ -69,6 +69,11 @@ class _RecordingControlPillState extends State<RecordingControlPill>
     widget.provider.toggleAudio(!widget.provider.isAudioEnabled);
   }
 
+  void _handleAddMarker() {
+    HapticFeedback.lightImpact();
+    widget.provider.addMarker();
+  }
+
   void _handleCancel() {
     HapticFeedback.mediumImpact();
     widget.onCancel();
@@ -218,6 +223,48 @@ class _RecordingControlPillState extends State<RecordingControlPill>
                       size: 20,
                     ),
                     onPressed: _handleToggleAudio,
+                  ),
+                  const SizedBox(width: 2),
+
+                  // Flag Moment / Marker button (Cap v0.6.3)
+                  IconButton(
+                    key: const ValueKey('pill_marker_btn'),
+                    tooltip: 'Flag moment (${widget.provider.markers.length})',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                    icon: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Icon(
+                          Icons.flag_rounded,
+                          color: widget.provider.markers.isNotEmpty
+                              ? AppTheme.cyanAccent
+                              : Colors.white,
+                          size: 19,
+                        ),
+                        if (widget.provider.markers.isNotEmpty)
+                          Positioned(
+                            right: -6,
+                            top: -4,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: AppTheme.cyanAccent,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                '${widget.provider.markers.length}',
+                                style: const TextStyle(
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.black,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    onPressed: _handleAddMarker,
                   ),
                   const SizedBox(width: 2),
 

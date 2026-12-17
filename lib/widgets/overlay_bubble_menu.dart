@@ -36,6 +36,7 @@ class _OverlayBubbleMenuState extends State<OverlayBubbleMenu>
   bool _isAudioEnabled = true;
   bool _isTouchesEnabled = false;
   bool _isStopping = false;
+  int _markerCount = 0;
 
   StreamSubscription? _dataSubscription;
   late final AnimationController _pulseController;
@@ -75,6 +76,7 @@ class _OverlayBubbleMenuState extends State<OverlayBubbleMenu>
             _isPaused = update.isPaused;
             _isAudioEnabled = update.isAudioEnabled;
             _isTouchesEnabled = update.isTouchesEnabled;
+            _markerCount = update.markerCount;
           });
         }
       } catch (e) {
@@ -391,7 +393,20 @@ class _OverlayBubbleMenuState extends State<OverlayBubbleMenu>
                               isActive: _isTouchesEnabled,
                               onTap: _toggleTouches,
                             ),
-                            const SizedBox(width: 12),
+                            const SizedBox(width: 10),
+
+                            // Flag Moment Marker (Cap v0.6.3)
+                            _buildOverlayAction(
+                              icon: Icons.flag_rounded,
+                              label: _markerCount > 0 ? 'Flag ($_markerCount)' : 'Flag',
+                              isActive: _markerCount > 0,
+                              color: const Color(0xFF06B6D4),
+                              onTap: () {
+                                setState(() => _markerCount++);
+                                _sendAction(OverlayAction.addMarker);
+                              },
+                            ),
+                            const SizedBox(width: 10),
 
                             // Toggle Mic
                             _buildOverlayAction(

@@ -82,6 +82,47 @@ class _HistoryScreenState extends State<HistoryScreen> {
     return groups;
   }
 
+  Future<void> _promptRename(
+    BuildContext context,
+    RecordingItem item,
+    HistoryProvider historyProv,
+  ) async {
+    final controller = TextEditingController(text: item.fileName);
+    final newName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppTheme.surfaceContainer,
+        title: const Text(
+          'Rename recording',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            hintText: 'Recording name',
+            hintStyle: TextStyle(color: AppTheme.textMuted),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Rename'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (newName != null && newName.trim().isNotEmpty) {
+      await historyProv.renameRecording(item.id, newName);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Consumer<HistoryProvider>(
@@ -289,7 +330,69 @@ class _HistoryScreenState extends State<HistoryScreen> {
               const SizedBox(width: 8),
             ],
           ),
-          body: SafeArea(child: bodyContent),
+          body: SafeArea(
+            child: Column(
+              children: [
+                Expanded(child: bodyContent),
+                if (_isSelectionMode)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 12,
+                    ),
+                    decoration: const BoxDecoration(
+                      color: AppTheme.surfaceContainer,
+                      border: Border(
+                        top: BorderSide(color: AppTheme.border),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        TextButton(
+                          onPressed: () {
+                            setState(() {
+                              if (_selectedIds.length == filteredItems.length) {
+                                _selectedIds.clear();
+                              } else {
+                                _selectedIds
+                                  ..clear()
+                                  ..addAll(filteredItems.map((e) => e.id));
+                              }
+                            });
+                          },
+                          child: Text(
+                            _selectedIds.length == filteredItems.length &&
+                                    filteredItems.isNotEmpty
+                                ? 'Deselect all'
+                                : 'Select all',
+                          ),
+                        ),
+                        const Spacer(),
+                        FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppTheme.recordRed,
+                          ),
+                          onPressed: _selectedIds.isEmpty
+                              ? null
+                              : () async {
+                                  final toDelete = Set<String>.from(_selectedIds);
+                                  await historyProv.deleteItems(toDelete);
+                                  if (mounted) {
+                                    setState(() {
+                                      _selectedIds.clear();
+                                      _isSelectionMode = false;
+                                    });
+                                  }
+                                },
+                          icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                          label: Text('Delete (${_selectedIds.length})'),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
         );
       },
     );
@@ -464,47 +567,94 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   ),
                   const SizedBox(height: 6),
 
-                  // Cloud / Device status badge
-                  if (item.isUploaded)
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: const [
-                        Icon(
-                          Icons.cloud_done_rounded,
-                          size: 14,
-                          color: AppTheme.successEmerald,
+                  // Cloud / Device status badge + Expiry & Marker badges
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (item.isUploaded && item.isExpired)
+                        const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.timer_off_rounded,
+                              size: 14,
+                              color: AppTheme.warningAmber,
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              'Expired',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.warningAmber,
+                              ),
+                            ),
+                          ],
+                        )
+                      else if (item.isUploaded)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.cloud_done_rounded,
+                              size: 14,
+                              color: AppTheme.successEmerald,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              item.isPasscodeProtected ? 'Protected' : 'Uploaded',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.successEmerald,
+                              ),
+                            ),
+                          ],
+                        )
+                      else
+                        const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.smartphone_rounded,
+                              size: 13,
+                              color: AppTheme.textMuted,
+                            ),
+                            SizedBox(width: 5),
+                            Text(
+                              'On device',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: AppTheme.textMuted,
+                              ),
+                            ),
+                          ],
                         ),
-                        SizedBox(width: 5),
-                        Text(
-                          'Uploaded',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: AppTheme.successEmerald,
-                          ),
+                      if (item.markers.isNotEmpty)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.flag_rounded,
+                              size: 13,
+                              color: AppTheme.warningAmber,
+                            ),
+                            const SizedBox(width: 3),
+                            Text(
+                              '${item.markers.length}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.warningAmber,
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
-                    )
-                  else
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: const [
-                        Icon(
-                          Icons.smartphone_rounded,
-                          size: 13,
-                          color: AppTheme.textMuted,
-                        ),
-                        SizedBox(width: 5),
-                        Text(
-                          'On device',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                            color: AppTheme.textMuted,
-                          ),
-                        ),
-                      ],
-                    ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -532,6 +682,16 @@ class _HistoryScreenState extends State<HistoryScreen> {
                   ),
                 ),
                 const PopupMenuItem(
+                  value: 'rename',
+                  child: Row(
+                    children: [
+                      Icon(Icons.edit_rounded, color: Colors.white, size: 18),
+                      SizedBox(width: 10),
+                      Text('Rename', style: TextStyle(color: Colors.white)),
+                    ],
+                  ),
+                ),
+                const PopupMenuItem(
                   value: 'delete',
                   child: Row(
                     children: [
@@ -551,6 +711,8 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       builder: (_) => PreviewScreen(recording: item),
                     ),
                   );
+                } else if (val == 'rename') {
+                  await _promptRename(context, item, historyProv);
                 } else if (val == 'delete') {
                   await historyProv.deleteRecording(item.id);
                 }

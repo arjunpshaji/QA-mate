@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
 import '../models/recording_item.dart';
+import '../providers/history_provider.dart';
+import '../providers/upload_provider.dart';
 import '../theme/app_theme.dart';
 
 class ShareScreen extends StatefulWidget {
@@ -13,15 +17,187 @@ class ShareScreen extends StatefulWidget {
 }
 
 class _ShareScreenState extends State<ShareScreen> {
-  String _whoCanWatch = 'Anyone with the link';
-  String _linkExpires = '7 days';
+  late RecordingItem _recording;
+  late String _whoCanWatch;
+  late String _linkExpires;
   bool _isCopied = false;
+  bool _isUpdating = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _recording = widget.recording;
+    _whoCanWatch = _recording.isPasscodeProtected
+        ? 'Passcode lock'
+        : 'Anyone with the link';
+    _linkExpires = _inferExpiryLabel(_recording.expiresAt);
+  }
+
+  String _inferExpiryLabel(DateTime? expiresAt) {
+    if (expiresAt == null) return '30 days';
+    final hoursLeft = expiresAt.difference(DateTime.now()).inHours;
+    if (hoursLeft <= 26) return '24 hours';
+    if (hoursLeft <= 24 * 8) return '7 days';
+    return '30 days';
+  }
+
+  int _daysFromLabel(String label) {
+    switch (label) {
+      case '24 hours':
+        return 1;
+      case '7 days':
+        return 7;
+      default:
+        return 30;
+    }
+  }
+
+  Future<void> _updateAccessMode(String label) async {
+    if (_isUpdating) return;
+    if (label == 'Passcode lock') {
+      final passcode = await _promptPasscodeDialog();
+      if (passcode == null || passcode.trim().isEmpty) return;
+      await _applyServerSharePatch(accessMode: 'passcode', passcode: passcode.trim());
+      if (mounted) setState(() => _whoCanWatch = label);
+    } else {
+      await _applyServerSharePatch(accessMode: 'anyone');
+      if (mounted) setState(() => _whoCanWatch = label);
+    }
+  }
+
+  Future<void> _updateExpiry(String label) async {
+    if (_isUpdating) return;
+    final days = _daysFromLabel(label);
+    await _applyServerSharePatch(expiresInDays: days);
+    if (mounted) setState(() => _linkExpires = label);
+  }
+
+  Future<void> _applyServerSharePatch({
+    int? expiresInDays,
+    String? accessMode,
+    String? passcode,
+  }) async {
+    setState(() => _isUpdating = true);
+    try {
+      final uploadProv = context.read<UploadProvider>();
+      final historyProv = context.read<HistoryProvider>();
+      final updated = await uploadProv.updateShareSettings(
+        _recording,
+        expiresInDays: expiresInDays,
+        accessMode: accessMode,
+        passcode: passcode,
+      );
+      if (updated != null && mounted) {
+        setState(() => _recording = updated);
+        await historyProv.loadHistory();
+      }
+    } catch (e) {
+      debugPrint('Error updating share settings: $e');
+    } finally {
+      if (mounted) setState(() => _isUpdating = false);
+    }
+  }
+
+  Future<String?> _promptPasscodeDialog() {
+    final controller = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppTheme.surfaceContainer,
+        title: const Text(
+          'Set Link Passcode',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: TextField(
+          controller: controller,
+          obscureText: true,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            hintText: 'Enter passcode',
+            hintStyle: TextStyle(color: AppTheme.textMuted),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmStopSharing() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppTheme.surfaceContainer,
+        title: const Text(
+          'Stop sharing?',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+        ),
+        content: const Text(
+          'This removes the cloud video and invalidates the share link immediately. Your local copy on this device stays safe.',
+          style: TextStyle(color: AppTheme.textSecondary),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Keep link'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: AppTheme.recordRed),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Stop sharing'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isUpdating = true);
+    final uploadProv = context.read<UploadProvider>();
+    final historyProv = context.read<HistoryProvider>();
+    final ok = await uploadProv.revokeShare(_recording);
+    await historyProv.loadHistory();
+    if (!mounted) return;
+    setState(() => _isUpdating = false);
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok
+              ? 'Share link revoked and cloud media deleted.'
+              : 'Could not reach server, local share metadata cleared.',
+        ),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+    Navigator.pop(context);
+  }
+
+  Future<void> _triggerSystemShare(String shareUrl) async {
+    try {
+      // ignore: deprecated_member_use
+      await Share.share(
+        'Watch this QA Mate screen recording: $shareUrl',
+        subject: _recording.fileName,
+      );
+    } catch (e) {
+      debugPrint('Native share error: $e');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final recording = widget.recording;
-    final shareUrl = recording.shareUrl ??
-        'reel.link/${recording.uploadId?.substring(0, 6) ?? recording.id.substring(0, 6)}';
+    final shareUrl = _recording.shareUrl ??
+        'https://share.qamate.io/r/${_recording.uploadId ?? _recording.id}';
 
     return Scaffold(
       backgroundColor: AppTheme.background,
@@ -47,6 +223,36 @@ class _ShareScreenState extends State<ShareScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // Expired Banner (BUG L7)
+              if (_recording.isExpired)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 16),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppTheme.warningAmber.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: AppTheme.warningAmber.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.timer_off_rounded, color: AppTheme.warningAmber),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'This share link has expired. Re-upload from preview to generate a fresh link.',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: AppTheme.warningAmber,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
               // Summary card
               Container(
                 padding: const EdgeInsets.all(14),
@@ -57,7 +263,6 @@ class _ShareScreenState extends State<ShareScreen> {
                 ),
                 child: Row(
                   children: [
-                    // Video icon thumbnail
                     Container(
                       width: 48,
                       height: 48,
@@ -66,7 +271,7 @@ class _ShareScreenState extends State<ShareScreen> {
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: const Icon(
-                        Icons.description_rounded,
+                        Icons.videocam_rounded,
                         color: AppTheme.primaryLight,
                         size: 26,
                       ),
@@ -77,7 +282,7 @@ class _ShareScreenState extends State<ShareScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            recording.fileName,
+                            _recording.fileName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -88,7 +293,7 @@ class _ShareScreenState extends State<ShareScreen> {
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            '${recording.effectiveDuration.inSeconds} s · ${recording.formattedFileSize}',
+                            '${_recording.effectiveDuration.inSeconds} s · ${_recording.formattedFileSize}',
                             style: const TextStyle(
                               fontSize: 12,
                               color: AppTheme.textSecondary,
@@ -103,24 +308,33 @@ class _ShareScreenState extends State<ShareScreen> {
                         vertical: 5,
                       ),
                       decoration: BoxDecoration(
-                        color: AppTheme.successEmerald.withValues(alpha: 0.15),
+                        color: (_recording.isExpired
+                                ? AppTheme.warningAmber
+                                : AppTheme.successEmerald)
+                            .withValues(alpha: 0.15),
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            Icons.cloud_done_rounded,
+                            _recording.isExpired
+                                ? Icons.timer_off_rounded
+                                : Icons.cloud_done_rounded,
                             size: 13,
-                            color: AppTheme.successEmerald,
+                            color: _recording.isExpired
+                                ? AppTheme.warningAmber
+                                : AppTheme.successEmerald,
                           ),
-                          SizedBox(width: 4),
+                          const SizedBox(width: 4),
                           Text(
-                            'Uploaded',
+                            _recording.isExpired ? 'Expired' : 'Uploaded',
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
-                              color: AppTheme.successEmerald,
+                              color: _recording.isExpired
+                                  ? AppTheme.warningAmber
+                                  : AppTheme.successEmerald,
                             ),
                           ),
                         ],
@@ -217,7 +431,7 @@ class _ShareScreenState extends State<ShareScreen> {
 
               const SizedBox(height: 24),
 
-              // Section: Link settings
+              // Section: Link settings (real Server-backed TTL & Passcode)
               const Text(
                 'Link settings',
                 style: TextStyle(
@@ -258,29 +472,39 @@ class _ShareScreenState extends State<ShareScreen> {
                             child: _buildSegmentButton(
                               'Anyone with the link',
                               _whoCanWatch == 'Anyone with the link',
-                              () => setState(
-                                () => _whoCanWatch = 'Anyone with the link',
-                              ),
+                              () => _updateAccessMode('Anyone with the link'),
                             ),
                           ),
                           Expanded(
                             child: _buildSegmentButton(
-                              'Only me',
-                              _whoCanWatch == 'Only me',
-                              () => setState(() => _whoCanWatch = 'Only me'),
+                              'Passcode lock',
+                              _whoCanWatch == 'Passcode lock',
+                              () => _updateAccessMode('Passcode lock'),
                             ),
                           ),
                         ],
                       ),
                     ),
                     const SizedBox(height: 16),
-                    const Text(
-                      'Link expires',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
-                      ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Link expires (max 30d)',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                          ),
+                        ),
+                        Text(
+                          _recording.formattedExpiryCountdown,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppTheme.textMuted,
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 10),
                     Container(
@@ -290,12 +514,12 @@ class _ShareScreenState extends State<ShareScreen> {
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Row(
-                        children: ['Never', '24 hours', '7 days'].map((exp) {
+                        children: ['24 hours', '7 days', '30 days'].map((exp) {
                           return Expanded(
                             child: _buildSegmentButton(
                               exp,
                               _linkExpires == exp,
-                              () => setState(() => _linkExpires = exp),
+                              () => _updateExpiry(exp),
                             ),
                           );
                         }).toList(),
@@ -323,37 +547,39 @@ class _ShareScreenState extends State<ShareScreen> {
                   _buildShareShortcut(
                     icon: Icons.chat_bubble_outline_rounded,
                     label: 'Messages',
-                    onTap: () {},
+                    onTap: () => _triggerSystemShare(shareUrl),
                   ),
                   _buildShareShortcut(
                     icon: Icons.mail_outline_rounded,
                     label: 'Email',
-                    onTap: () {},
+                    onTap: () => _triggerSystemShare(shareUrl),
                   ),
                   _buildShareShortcut(
-                    icon: Icons.sensors_rounded,
-                    label: 'Nearby',
-                    onTap: () {},
+                    icon: Icons.copy_rounded,
+                    label: 'Copy URL',
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: shareUrl));
+                      setState(() => _isCopied = true);
+                    },
                   ),
                   _buildShareShortcut(
                     icon: Icons.more_horiz_rounded,
                     label: 'More',
-                    onTap: () {},
+                    onTap: () => _triggerSystemShare(shareUrl),
                   ),
                 ],
               ),
 
               const SizedBox(height: 28),
 
-              // Danger: Stop sharing
+              // Danger: Stop sharing (real R2 + KV deletion)
               Center(
                 child: TextButton(
-                  onPressed: () {
-                    Navigator.pop(context);
-                  },
-                  child: const Text(
-                    'Stop sharing',
-                    style: TextStyle(
+                  key: const ValueKey('stop_sharing_btn'),
+                  onPressed: _isUpdating ? null : _confirmStopSharing,
+                  child: Text(
+                    _isUpdating ? 'Updating...' : 'Stop sharing',
+                    style: const TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.w700,
                       color: AppTheme.recordRed,

@@ -10,6 +10,7 @@ import 'package:qa_mate/providers/recording_provider.dart';
 import 'package:qa_mate/providers/upload_provider.dart';
 import 'package:qa_mate/services/history_repository.dart';
 import 'package:qa_mate/services/screen_recorder_service.dart';
+import 'package:qa_mate/services/thumbnail_service.dart';
 import 'package:qa_mate/services/upload_service.dart';
 import 'package:qa_mate/screens/settings_screen.dart';
 import 'package:qa_mate/widgets/reel_record_button.dart';
@@ -19,11 +20,13 @@ Widget buildTestApp() {
   final historyRepo = RecordingHistoryRepository();
   final recorderService = SimulatedScreenRecorderService();
   final uploadService = MockUploadService();
+  final thumbnailService = AppThumbnailService();
 
   return MultiProvider(
     providers: [
       Provider<ScreenRecorderService>.value(value: recorderService),
       Provider<UploadService>.value(value: uploadService),
+      Provider<ThumbnailService>.value(value: thumbnailService),
       Provider<RecordingHistoryRepository>.value(value: historyRepo),
       ChangeNotifierProvider<RecordingProvider>(
         create: (_) => RecordingProvider(
@@ -55,8 +58,9 @@ void main() {
       await tester.pumpWidget(buildTestApp());
       await tester.pump(const Duration(milliseconds: 500));
 
-      // Storage pill
-      expect(find.text('3.2 of 10 GB'), findsOneWidget);
+      // Dynamic storage & cloud health pill
+      expect(find.byKey(const ValueKey('storage_health_pill')), findsOneWidget);
+      expect(find.text('0 B · 0 clips'), findsOneWidget);
 
       // Hero record button
       expect(find.byKey(const ValueKey('record_button')), findsOneWidget);

@@ -1,6 +1,47 @@
 import 'dart:convert';
 import 'dart:io';
 
+/// A timestamped moment flagged by the user while recording (e.g. a bug reproduction step).
+class RecordingMarker {
+  final int timestampMs;
+  final String label;
+
+  const RecordingMarker({
+    required this.timestampMs,
+    this.label = 'Bug moment',
+  });
+
+  Duration get position => Duration(milliseconds: timestampMs);
+
+  String get formattedTimestamp {
+    final totalSeconds = (timestampMs / 1000).floor();
+    final minutes = (totalSeconds ~/ 60).toString().padLeft(2, '0');
+    final seconds = (totalSeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
+  }
+
+  RecordingMarker copyWith({int? timestampMs, String? label}) {
+    return RecordingMarker(
+      timestampMs: timestampMs ?? this.timestampMs,
+      label: label ?? this.label,
+    );
+  }
+
+  Map<String, dynamic> toMap() {
+    return {
+      'timestampMs': timestampMs,
+      'label': label,
+    };
+  }
+
+  factory RecordingMarker.fromMap(Map<String, dynamic> map) {
+    return RecordingMarker(
+      timestampMs: (map['timestampMs'] as num?)?.toInt() ?? 0,
+      label: map['label'] as String? ?? 'Moment',
+    );
+  }
+}
+
 class RecordingItem {
   final String id;
   final String filePath;
@@ -12,8 +53,14 @@ class RecordingItem {
   final DateTime? expiresAt;
   final String? thumbnailPath;
   final String? uploadId;
+  final String? manageToken;
   final Duration? trimStart;
   final Duration? trimEnd;
+  final List<RecordingMarker> markers;
+  final String? resolution;
+  final int? frameRate;
+  final int? bitrateMbps;
+  final bool isPasscodeProtected;
 
   const RecordingItem({
     required this.id,
@@ -26,8 +73,14 @@ class RecordingItem {
     this.expiresAt,
     this.thumbnailPath,
     this.uploadId,
+    this.manageToken,
     this.trimStart,
     this.trimEnd,
+    this.markers = const [],
+    this.resolution,
+    this.frameRate,
+    this.bitrateMbps,
+    this.isPasscodeProtected = false,
   });
 
   bool get isUploaded => shareUrl != null && shareUrl!.isNotEmpty;
@@ -122,8 +175,14 @@ class RecordingItem {
     DateTime? expiresAt,
     String? thumbnailPath,
     String? uploadId,
+    String? manageToken,
     Duration? trimStart,
     Duration? trimEnd,
+    List<RecordingMarker>? markers,
+    String? resolution,
+    int? frameRate,
+    int? bitrateMbps,
+    bool? isPasscodeProtected,
   }) {
     return RecordingItem(
       id: id ?? this.id,
@@ -136,8 +195,38 @@ class RecordingItem {
       expiresAt: expiresAt ?? this.expiresAt,
       thumbnailPath: thumbnailPath ?? this.thumbnailPath,
       uploadId: uploadId ?? this.uploadId,
+      manageToken: manageToken ?? this.manageToken,
       trimStart: trimStart ?? this.trimStart,
       trimEnd: trimEnd ?? this.trimEnd,
+      markers: markers ?? this.markers,
+      resolution: resolution ?? this.resolution,
+      frameRate: frameRate ?? this.frameRate,
+      bitrateMbps: bitrateMbps ?? this.bitrateMbps,
+      isPasscodeProtected: isPasscodeProtected ?? this.isPasscodeProtected,
+    );
+  }
+
+  /// Returns a copy with cloud share fields cleared (after revoking share or expiry).
+  RecordingItem clearShareInfo() {
+    return RecordingItem(
+      id: id,
+      filePath: filePath,
+      fileName: fileName,
+      createdAt: createdAt,
+      duration: duration,
+      fileSizeBytes: fileSizeBytes,
+      shareUrl: null,
+      expiresAt: null,
+      thumbnailPath: thumbnailPath,
+      uploadId: null,
+      manageToken: null,
+      trimStart: trimStart,
+      trimEnd: trimEnd,
+      markers: markers,
+      resolution: resolution,
+      frameRate: frameRate,
+      bitrateMbps: bitrateMbps,
+      isPasscodeProtected: false,
     );
   }
 
@@ -153,12 +242,19 @@ class RecordingItem {
       'expiresAt': expiresAt?.toIso8601String(),
       'thumbnailPath': thumbnailPath,
       'uploadId': uploadId,
+      'manageToken': manageToken,
       'trimStartMs': trimStart?.inMilliseconds,
       'trimEndMs': trimEnd?.inMilliseconds,
+      'markers': markers.map((m) => m.toMap()).toList(),
+      'resolution': resolution,
+      'frameRate': frameRate,
+      'bitrateMbps': bitrateMbps,
+      'isPasscodeProtected': isPasscodeProtected,
     };
   }
 
   factory RecordingItem.fromMap(Map<String, dynamic> map) {
+    final rawMarkers = map['markers'] as List<dynamic>?;
     return RecordingItem(
       id: map['id'] as String,
       filePath: map['filePath'] as String,
@@ -172,12 +268,23 @@ class RecordingItem {
           : null,
       thumbnailPath: map['thumbnailPath'] as String?,
       uploadId: map['uploadId'] as String?,
+      manageToken: map['manageToken'] as String?,
       trimStart: map['trimStartMs'] != null
           ? Duration(milliseconds: map['trimStartMs'] as int)
           : null,
       trimEnd: map['trimEndMs'] != null
           ? Duration(milliseconds: map['trimEndMs'] as int)
           : null,
+      markers: rawMarkers != null
+          ? rawMarkers
+              .whereType<Map<String, dynamic>>()
+              .map(RecordingMarker.fromMap)
+              .toList()
+          : const [],
+      resolution: map['resolution'] as String?,
+      frameRate: map['frameRate'] as int?,
+      bitrateMbps: map['bitrateMbps'] as int?,
+      isPasscodeProtected: map['isPasscodeProtected'] as bool? ?? false,
     );
   }
 

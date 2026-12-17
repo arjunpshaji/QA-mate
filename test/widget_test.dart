@@ -45,8 +45,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    // Verify Reel title, storage indicator, and Record button
-    expect(find.text('3.2 of 10 GB'), findsOneWidget);
+    // Verify Reel title, dynamic storage/health indicator, and Record button
+    expect(find.text('0 B · 0 clips'), findsOneWidget);
     expect(find.text('Record'), findsWidgets);
     expect(find.text('Voice'), findsOneWidget);
     expect(find.text('Touches'), findsOneWidget);

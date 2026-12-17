@@ -7,6 +7,7 @@ class OverlayStateUpdate {
   final bool isAudioEnabled;
   final bool isTouchesEnabled;
   final String status;
+  final int markerCount;
 
   const OverlayStateUpdate({
     required this.elapsedSeconds,
@@ -14,6 +15,7 @@ class OverlayStateUpdate {
     required this.isAudioEnabled,
     required this.isTouchesEnabled,
     required this.status,
+    this.markerCount = 0,
   });
 
   Map<String, dynamic> toMap() => {
@@ -23,6 +25,7 @@ class OverlayStateUpdate {
     'isAudioEnabled': isAudioEnabled,
     'isTouchesEnabled': isTouchesEnabled,
     'status': status,
+    'markerCount': markerCount,
   };
 
   factory OverlayStateUpdate.fromMap(Map<String, dynamic> map) {
@@ -32,6 +35,7 @@ class OverlayStateUpdate {
       isAudioEnabled: map['isAudioEnabled'] as bool? ?? true,
       isTouchesEnabled: map['isTouchesEnabled'] as bool? ?? false,
       status: map['status'] as String? ?? 'idle',
+      markerCount: map['markerCount'] as int? ?? 0,
     );
   }
 
@@ -42,7 +46,7 @@ class OverlayStateUpdate {
 
   @override
   String toString() =>
-      'OverlayStateUpdate(elapsed: ${elapsedSeconds}s, paused: $isPaused, mic: $isAudioEnabled, touches: $isTouchesEnabled, status: $status)';
+      'OverlayStateUpdate(elapsed: ${elapsedSeconds}s, paused: $isPaused, mic: $isAudioEnabled, touches: $isTouchesEnabled, status: $status, markers: $markerCount)';
 }
 
 /// Standardized action names and payloads sent from the overlay isolate back to the main app isolate.
@@ -51,6 +55,7 @@ class OverlayAction {
   static const String pauseResume = 'pause_resume';
   static const String toggleMic = 'toggle_mic';
   static const String toggleTouches = 'toggle_touches';
+  static const String addMarker = 'add_marker';
   static const String discard = 'discard';
   static const String openApp = 'open_app';
   static const String requestSync = 'request_sync';

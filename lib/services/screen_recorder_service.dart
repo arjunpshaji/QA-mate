@@ -14,15 +14,41 @@ enum RecorderPermissionStatus {
 
 abstract class ScreenRecorderService {
   Future<bool> isSupported();
-  Future<RecorderPermissionStatus> checkPermissions();
-  Future<RecorderPermissionStatus> requestPermissions();
+  Future<RecorderPermissionStatus> checkPermissions({
+    bool requireMicrophone = true,
+  });
+  Future<RecorderPermissionStatus> requestPermissions({
+    bool requireMicrophone = true,
+  });
   Future<bool> openSettings();
-  Future<bool> startRecording({required String outputPath, bool showTouches = false});
+  Future<bool> startRecording({
+    required String outputPath,
+    bool showTouches = false,
+    String resolution = '1080p',
+    int frameRate = 60,
+    int bitrateMbps = 12,
+    bool enableMicrophone = true,
+    bool enableDeviceAudio = false,
+  });
   Future<String?> stopRecording();
   Future<void> cancelRecording();
   Future<bool> pauseRecording();
   Future<bool> resumeRecording();
   Future<bool> bringAppToForeground();
+
+  /// Losslessly trims [inputPath] to [startMs]..[endMs] and writes to [outputPath].
+  /// Returns [outputPath] on success, or null if trimming failed or is unsupported.
+  Future<String?> trimVideo({
+    required String inputPath,
+    required String outputPath,
+    required int startMs,
+    required int endMs,
+  });
+
+  /// Registers a listener for native-initiated events (e.g. external system stop or encoder error).
+  void setExternalEventHandler(
+    void Function(String event, Map<String, dynamic>? data)? handler,
+  );
 
   Future<bool> getShowTouches();
   Future<bool> setShowTouches(bool enabled);
@@ -37,6 +63,31 @@ class PlatformScreenRecorderService implements ScreenRecorderService {
 
   String? _activeOutputPath;
   bool _isRecording = false;
+  void Function(String event, Map<String, dynamic>? data)? _externalEventHandler;
+
+  PlatformScreenRecorderService() {
+    _channel.setMethodCallHandler(_handleNativeCallback);
+  }
+
+  Future<dynamic> _handleNativeCallback(MethodCall call) async {
+    final rawArgs = call.arguments;
+    final Map<String, dynamic>? data = rawArgs is Map
+        ? Map<String, dynamic>.from(rawArgs)
+        : null;
+    if (call.method == 'onRecordingStopped' ||
+        call.method == 'onRecordingError') {
+      _isRecording = false;
+    }
+    _externalEventHandler?.call(call.method, data);
+    return null;
+  }
+
+  @override
+  void setExternalEventHandler(
+    void Function(String event, Map<String, dynamic>? data)? handler,
+  ) {
+    _externalEventHandler = handler;
+  }
 
   @override
   Future<bool> isSupported() async {
@@ -52,19 +103,23 @@ class PlatformScreenRecorderService implements ScreenRecorderService {
   }
 
   @override
-  Future<RecorderPermissionStatus> checkPermissions() async {
+  Future<RecorderPermissionStatus> checkPermissions({
+    bool requireMicrophone = true,
+  }) async {
     if (kIsWeb || (!Platform.isAndroid && !Platform.isIOS)) {
       return RecorderPermissionStatus.granted;
     }
 
     try {
-      // Check microphone permission
-      final micStatus = await Permission.microphone.status;
-      if (micStatus.isPermanentlyDenied) {
-        return RecorderPermissionStatus.permanentlyDenied;
-      }
-      if (micStatus.isDenied) {
-        return RecorderPermissionStatus.denied;
+      // Only require microphone permission when microphone capture is enabled (Cap #5790).
+      if (requireMicrophone) {
+        final micStatus = await Permission.microphone.status;
+        if (micStatus.isPermanentlyDenied) {
+          return RecorderPermissionStatus.permanentlyDenied;
+        }
+        if (micStatus.isDenied) {
+          return RecorderPermissionStatus.denied;
+        }
       }
 
       // Check notification permission for Android 13+ foreground service
@@ -86,27 +141,36 @@ class PlatformScreenRecorderService implements ScreenRecorderService {
   }
 
   @override
-  Future<RecorderPermissionStatus> requestPermissions() async {
+  Future<RecorderPermissionStatus> requestPermissions({
+    bool requireMicrophone = true,
+  }) async {
     if (kIsWeb || (!Platform.isAndroid && !Platform.isIOS)) {
       return RecorderPermissionStatus.granted;
     }
 
     try {
-      final Map<Permission, PermissionStatus> statuses = await [
-        Permission.microphone,
+      final permissions = <Permission>[
+        if (requireMicrophone) Permission.microphone,
         if (Platform.isAndroid) Permission.notification,
-      ].request();
+      ];
+      if (permissions.isEmpty) {
+        return RecorderPermissionStatus.granted;
+      }
+
+      final Map<Permission, PermissionStatus> statuses =
+          await permissions.request();
 
       final micStatus = statuses[Permission.microphone];
       final notifStatus = statuses[Permission.notification];
 
-      if (micStatus?.isPermanentlyDenied == true ||
+      if ((requireMicrophone && micStatus?.isPermanentlyDenied == true) ||
           notifStatus?.isPermanentlyDenied == true) {
         return RecorderPermissionStatus.permanentlyDenied;
       }
 
-      if (micStatus?.isGranted == true &&
-          (notifStatus == null || notifStatus.isGranted)) {
+      final micOk = !requireMicrophone || micStatus?.isGranted == true;
+      final notifOk = notifStatus == null || notifStatus.isGranted;
+      if (micOk && notifOk) {
         return RecorderPermissionStatus.granted;
       }
 
@@ -132,7 +196,15 @@ class PlatformScreenRecorderService implements ScreenRecorderService {
   }
 
   @override
-  Future<bool> startRecording({required String outputPath, bool showTouches = false}) async {
+  Future<bool> startRecording({
+    required String outputPath,
+    bool showTouches = false,
+    String resolution = '1080p',
+    int frameRate = 60,
+    int bitrateMbps = 12,
+    bool enableMicrophone = true,
+    bool enableDeviceAudio = false,
+  }) async {
     try {
       _activeOutputPath = outputPath;
       final bool? success = await _channel.invokeMethod<bool>(
@@ -140,6 +212,11 @@ class PlatformScreenRecorderService implements ScreenRecorderService {
         {
           'outputPath': outputPath,
           'showTouches': showTouches,
+          'resolution': resolution,
+          'frameRate': frameRate,
+          'bitrateMbps': bitrateMbps,
+          'enableMicrophone': enableMicrophone,
+          'enableDeviceAudio': enableDeviceAudio,
         },
       );
       _isRecording = success == true;
@@ -154,6 +231,31 @@ class PlatformScreenRecorderService implements ScreenRecorderService {
       _isRecording = false;
       _activeOutputPath = null;
       return false;
+    }
+  }
+
+  @override
+  Future<String?> trimVideo({
+    required String inputPath,
+    required String outputPath,
+    required int startMs,
+    required int endMs,
+  }) async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      final String? trimmedPath = await _channel.invokeMethod<String>(
+        'trimVideo',
+        {
+          'inputPath': inputPath,
+          'outputPath': outputPath,
+          'startMs': startMs,
+          'endMs': endMs,
+        },
+      );
+      return trimmedPath;
+    } catch (e) {
+      debugPrint('Error trimming video natively: $e');
+      return null;
     }
   }
 
@@ -299,29 +401,72 @@ class SimulatedScreenRecorderService implements ScreenRecorderService {
   String? _activeOutputPath;
   bool _isSimulating = false;
   bool _simulatedShowTouches = false;
+  void Function(String event, Map<String, dynamic>? data)? _externalEventHandler;
+
+  @override
+  void setExternalEventHandler(
+    void Function(String event, Map<String, dynamic>? data)? handler,
+  ) {
+    _externalEventHandler = handler;
+  }
+
+  /// Helper for unit tests to simulate native stop/error events.
+  void emitExternalEvent(String event, [Map<String, dynamic>? data]) {
+    if (event == 'onRecordingStopped' || event == 'onRecordingError') {
+      _isSimulating = false;
+    }
+    _externalEventHandler?.call(event, data);
+  }
 
   @override
   Future<bool> isSupported() async => true;
 
   @override
-  Future<RecorderPermissionStatus> checkPermissions() async =>
+  Future<RecorderPermissionStatus> checkPermissions({
+    bool requireMicrophone = true,
+  }) async =>
       RecorderPermissionStatus.granted;
 
   @override
-  Future<RecorderPermissionStatus> requestPermissions() async =>
+  Future<RecorderPermissionStatus> requestPermissions({
+    bool requireMicrophone = true,
+  }) async =>
       RecorderPermissionStatus.granted;
 
   @override
   Future<bool> openSettings() async => true;
 
   @override
-  Future<bool> startRecording({required String outputPath, bool showTouches = false}) async {
+  Future<bool> startRecording({
+    required String outputPath,
+    bool showTouches = false,
+    String resolution = '1080p',
+    int frameRate = 60,
+    int bitrateMbps = 12,
+    bool enableMicrophone = true,
+    bool enableDeviceAudio = false,
+  }) async {
     _activeOutputPath = outputPath;
     _isSimulating = true;
     if (showTouches) {
       _simulatedShowTouches = true;
     }
     return true;
+  }
+
+  @override
+  Future<String?> trimVideo({
+    required String inputPath,
+    required String outputPath,
+    required int startMs,
+    required int endMs,
+  }) async {
+    final inFile = File(inputPath);
+    if (!await inFile.exists()) return null;
+    final outFile = File(outputPath);
+    await outFile.parent.create(recursive: true);
+    await inFile.copy(outputPath);
+    return outputPath;
   }
 
   @override
@@ -448,19 +593,61 @@ class AdaptiveScreenRecorderService implements ScreenRecorderService {
   Future<bool> isSupported() => _activeService.isSupported();
 
   @override
-  Future<RecorderPermissionStatus> checkPermissions() =>
-      _activeService.checkPermissions();
+  Future<RecorderPermissionStatus> checkPermissions({
+    bool requireMicrophone = true,
+  }) =>
+      _activeService.checkPermissions(requireMicrophone: requireMicrophone);
 
   @override
-  Future<RecorderPermissionStatus> requestPermissions() =>
-      _activeService.requestPermissions();
+  Future<RecorderPermissionStatus> requestPermissions({
+    bool requireMicrophone = true,
+  }) =>
+      _activeService.requestPermissions(requireMicrophone: requireMicrophone);
 
   @override
   Future<bool> openSettings() => _activeService.openSettings();
 
   @override
-  Future<bool> startRecording({required String outputPath, bool showTouches = false}) =>
-      _activeService.startRecording(outputPath: outputPath, showTouches: showTouches);
+  Future<bool> startRecording({
+    required String outputPath,
+    bool showTouches = false,
+    String resolution = '1080p',
+    int frameRate = 60,
+    int bitrateMbps = 12,
+    bool enableMicrophone = true,
+    bool enableDeviceAudio = false,
+  }) =>
+      _activeService.startRecording(
+        outputPath: outputPath,
+        showTouches: showTouches,
+        resolution: resolution,
+        frameRate: frameRate,
+        bitrateMbps: bitrateMbps,
+        enableMicrophone: enableMicrophone,
+        enableDeviceAudio: enableDeviceAudio,
+      );
+
+  @override
+  Future<String?> trimVideo({
+    required String inputPath,
+    required String outputPath,
+    required int startMs,
+    required int endMs,
+  }) =>
+      _activeService.trimVideo(
+        inputPath: inputPath,
+        outputPath: outputPath,
+        startMs: startMs,
+        endMs: endMs,
+      );
+
+  @override
+  void setExternalEventHandler(
+    void Function(String event, Map<String, dynamic>? data)? handler,
+  ) {
+    _platformService.setExternalEventHandler(handler);
+    _simulatedService.setExternalEventHandler(handler);
+  }
 
   @override
   Future<String?> stopRecording() => _activeService.stopRecording();

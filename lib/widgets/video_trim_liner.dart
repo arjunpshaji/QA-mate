@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../models/recording_item.dart';
 import '../theme/app_theme.dart';
 
 class VideoTrimLiner extends StatelessWidget {
@@ -12,6 +13,8 @@ class VideoTrimLiner extends StatelessWidget {
   final Duration? currentPosition;
   final VoidCallback? onPlayPause;
   final ValueChanged<Duration>? onSeek;
+  final List<RecordingMarker> markers;
+  final ValueChanged<RecordingMarker>? onMarkerTap;
 
   const VideoTrimLiner({
     super.key,
@@ -25,6 +28,8 @@ class VideoTrimLiner extends StatelessWidget {
     this.currentPosition,
     this.onPlayPause,
     this.onSeek,
+    this.markers = const [],
+    this.onMarkerTap,
   });
 
   String _formatDuration(Duration d) {
@@ -304,6 +309,42 @@ class VideoTrimLiner extends StatelessWidget {
                               ),
                             ),
                           ),
+
+                          // Recording Marker Pins (Cap v0.6.3)
+                          for (final marker in markers)
+                            Positioned(
+                              left: ((marker.timestampMs / totalMs).clamp(0.0, 1.0) *
+                                          usableWidth +
+                                      (handleWidth / 2))
+                                  .clamp(0.0, trackWidth - 14),
+                              top: 2,
+                              child: GestureDetector(
+                                onTap: () {
+                                  if (onMarkerTap != null) {
+                                    onMarkerTap!(marker);
+                                  } else {
+                                    onSeek?.call(marker.position);
+                                  }
+                                },
+                                child: Tooltip(
+                                  message: '${marker.formattedTimestamp} · ${marker.label}',
+                                  child: Container(
+                                    width: 14,
+                                    height: 14,
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.warningAmber,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: Colors.black, width: 1.5),
+                                    ),
+                                    child: const Icon(
+                                      Icons.flag_rounded,
+                                      size: 8,
+                                      color: Colors.black,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
 
                           // Playhead Needle
                           if (currentPosition != null)

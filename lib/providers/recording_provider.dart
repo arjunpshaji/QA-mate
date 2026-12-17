@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
-import '../models/recording_item.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/overlay_event.dart';
+import '../models/recording_item.dart';
 import '../services/app_overlay_manager.dart';
 import '../services/history_repository.dart';
 import '../services/screen_recorder_service.dart';
 import '../services/thumbnail_service.dart';
+import '../services/upload_service.dart';
 
 enum RecordingStatus {
   idle,
@@ -19,6 +21,13 @@ enum RecordingStatus {
 }
 
 class RecordingProvider extends ChangeNotifier {
+  static const String _prefsResolutionKey = 'qa_mate_pref_resolution';
+  static const String _prefsFpsKey = 'qa_mate_pref_fps';
+  static const String _prefsBitrateKey = 'qa_mate_pref_bitrate';
+  static const String _prefsCountdownKey = 'qa_mate_pref_countdown';
+  static const String _prefsMicKey = 'qa_mate_pref_mic';
+  static const String _prefsDeviceSoundKey = 'qa_mate_pref_device_sound';
+
   final ScreenRecorderService recorderService;
   final RecordingHistoryRepository historyRepository;
   final ThumbnailService thumbnailService;
@@ -28,6 +37,7 @@ class RecordingProvider extends ChangeNotifier {
     required this.historyRepository,
     ThumbnailService? thumbnailService,
   }) : thumbnailService = thumbnailService ?? AppThumbnailService() {
+    recorderService.setExternalEventHandler(_handleExternalEvent);
     _init();
   }
 
@@ -36,6 +46,11 @@ class RecordingProvider extends ChangeNotifier {
   bool get isRecording => _status == RecordingStatus.recording;
   bool get isPaused => _status == RecordingStatus.paused;
   bool get isIdle => _status == RecordingStatus.idle;
+  bool get isBusy =>
+      _status == RecordingStatus.recording ||
+      _status == RecordingStatus.paused ||
+      _status == RecordingStatus.preparing ||
+      _status == RecordingStatus.finishing;
 
   RecorderPermissionStatus _permissionStatus = RecorderPermissionStatus.unknown;
   RecorderPermissionStatus get permissionStatus => _permissionStatus;
@@ -80,31 +95,52 @@ class RecordingProvider extends ChangeNotifier {
   bool _canWriteSettings = true;
   bool get canWriteSettings => _canWriteSettings;
 
-  /// Notifies when a recording was completed (especially from the floating overlay)
+  final List<RecordingMarker> _markers = [];
+  List<RecordingMarker> get markers => List.unmodifiable(_markers);
+
+  /// Estimated cloud size in MB per minute at the chosen bitrate.
+  double get estimatedMbPerMinute => (_bitrateMbps * 60.0) / 8.0;
+
+  /// Estimated max minutes at current bitrate before hitting the 95 MB Worker upload cap.
+  int get maxSafeMinutesForCloud =>
+      (PresignedUploadService.maxUploadBytes / (1024 * 1024) / estimatedMbPerMinute)
+          .floor()
+          .clamp(1, maxDuration.inMinutes);
+
+  bool get exceedsCloudLimitAtMaxDuration =>
+      (estimatedMbPerMinute * maxDuration.inMinutes) >
+      (PresignedUploadService.maxUploadBytes / (1024 * 1024));
+
+  /// Notifies when a recording was completed (from overlay, max limit, or external stop).
   final ValueNotifier<RecordingItem?> lastCompletedRecording = ValueNotifier(null);
 
   void setResolution(String res) {
     _resolution = res;
+    _savePrefString(_prefsResolutionKey, res);
     notifyListeners();
   }
 
   void setFrameRate(int fps) {
     _frameRate = fps;
+    _savePrefInt(_prefsFpsKey, fps);
     notifyListeners();
   }
 
   void setBitrate(int bitrate) {
     _bitrateMbps = bitrate;
+    _savePrefInt(_prefsBitrateKey, bitrate);
     notifyListeners();
   }
 
   void setCountdownSeconds(int seconds) {
     _countdownSeconds = seconds;
+    _savePrefInt(_prefsCountdownKey, seconds);
     notifyListeners();
   }
 
   void toggleDeviceSound(bool enabled) {
     _deviceSoundEnabled = enabled;
+    _savePrefBool(_prefsDeviceSoundKey, enabled);
     notifyListeners();
   }
 
@@ -113,10 +149,47 @@ class RecordingProvider extends ChangeNotifier {
 
   Timer? _tickerTimer;
   DateTime? _recordingStartTime;
+  String? _activeRecordingPath;
 
   Future<void> _init() async {
+    await _loadPreferences();
     await checkPermissions();
     await _initShowTouches();
+  }
+
+  Future<void> _loadPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _resolution = prefs.getString(_prefsResolutionKey) ?? _resolution;
+      _frameRate = prefs.getInt(_prefsFpsKey) ?? _frameRate;
+      _bitrateMbps = prefs.getInt(_prefsBitrateKey) ?? _bitrateMbps;
+      _countdownSeconds = prefs.getInt(_prefsCountdownKey) ?? _countdownSeconds;
+      _isAudioEnabled = prefs.getBool(_prefsMicKey) ?? _isAudioEnabled;
+      _deviceSoundEnabled =
+          prefs.getBool(_prefsDeviceSoundKey) ?? _deviceSoundEnabled;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> _savePrefString(String key, String value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(key, value);
+    } catch (_) {}
+  }
+
+  Future<void> _savePrefInt(String key, int value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(key, value);
+    } catch (_) {}
+  }
+
+  Future<void> _savePrefBool(String key, bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(key, value);
+    } catch (_) {}
   }
 
   Future<void> _initShowTouches() async {
@@ -137,35 +210,66 @@ class RecordingProvider extends ChangeNotifier {
       isAudioEnabled: _isAudioEnabled,
       isTouchesEnabled: _isShowTouchesEnabled,
       status: status ?? _status.name,
+      markerCount: _markers.length,
     );
   }
 
   void toggleAudio(bool enabled) {
     _isAudioEnabled = enabled;
+    _savePrefBool(_prefsMicKey, enabled);
     notifyListeners();
     _syncOverlayState();
   }
 
+  /// Adds a timestamped marker at the current elapsed recording position (Cap v0.6.3).
+  void addMarker({String? label}) {
+    if (_status != RecordingStatus.recording &&
+        _status != RecordingStatus.paused) {
+      return;
+    }
+    final currentElapsed = _computeCurrentElapsed();
+    final trimmed = label?.trim();
+    final markerLabel = (trimmed != null && trimmed.isNotEmpty)
+        ? trimmed
+        : 'Moment #${_markers.length + 1}';
+    _markers.add(
+      RecordingMarker(
+        timestampMs: currentElapsed.inMilliseconds,
+        label: markerLabel,
+      ),
+    );
+    notifyListeners();
+    _syncOverlayState();
+  }
+
+  Duration _computeCurrentElapsed() {
+    if (_status == RecordingStatus.recording && _recordingStartTime != null) {
+      return DateTime.now().difference(_recordingStartTime!);
+    }
+    return _elapsed;
+  }
+
   Future<void> togglePause() async {
     if (_status == RecordingStatus.recording) {
+      final ok = await recorderService.pauseRecording();
+      if (!ok) {
+        debugPrint('Native pause failed or unsupported on this device');
+        return;
+      }
+      _elapsed = _computeCurrentElapsed();
       _status = RecordingStatus.paused;
       _tickerTimer?.cancel();
-      try {
-        await recorderService.pauseRecording();
-      } catch (e) {
-        debugPrint('Error pausing recorder: $e');
-      }
       notifyListeners();
       _syncOverlayState(status: 'paused');
     } else if (_status == RecordingStatus.paused) {
+      final ok = await recorderService.resumeRecording();
+      if (!ok) {
+        debugPrint('Native resume failed');
+        return;
+      }
       _status = RecordingStatus.recording;
       _recordingStartTime = DateTime.now().subtract(_elapsed);
       _startTimer();
-      try {
-        await recorderService.resumeRecording();
-      } catch (e) {
-        debugPrint('Error resuming recorder: $e');
-      }
       notifyListeners();
       _syncOverlayState(status: 'recording');
     }
@@ -198,7 +302,6 @@ class RecordingProvider extends ChangeNotifier {
           return false;
         }
       } else {
-        // Permission or developer options needed
         _isShowTouchesEnabled = false;
         notifyListeners();
         _syncOverlayState();
@@ -242,7 +345,9 @@ class RecordingProvider extends ChangeNotifier {
 
   Future<void> checkPermissions() async {
     try {
-      _permissionStatus = await recorderService.checkPermissions();
+      _permissionStatus = await recorderService.checkPermissions(
+        requireMicrophone: _isAudioEnabled,
+      );
       notifyListeners();
     } catch (e) {
       debugPrint('Error checking permissions: $e');
@@ -251,7 +356,9 @@ class RecordingProvider extends ChangeNotifier {
 
   Future<bool> requestPermissions() async {
     try {
-      _permissionStatus = await recorderService.requestPermissions();
+      _permissionStatus = await recorderService.requestPermissions(
+        requireMicrophone: _isAudioEnabled,
+      );
       notifyListeners();
       return _permissionStatus == RecorderPermissionStatus.granted;
     } catch (e) {
@@ -264,59 +371,82 @@ class RecordingProvider extends ChangeNotifier {
 
   Future<void> openSettings() async {
     await recorderService.openSettings();
-    // Re-check after returning from settings
     await checkPermissions();
   }
 
   Future<bool> startRecording() async {
+    if (isBusy) {
+      return false;
+    }
+
     _errorMessage = null;
     _status = RecordingStatus.preparing;
+    _markers.clear();
     notifyListeners();
 
     try {
-      // 1. Verify permissions
+      // 1. Verify permissions (only requiring mic when Voice is On - Cap #5790)
+      final currentPerm = await recorderService.checkPermissions(
+        requireMicrophone: _isAudioEnabled,
+      );
+      _permissionStatus = currentPerm;
       if (_permissionStatus != RecorderPermissionStatus.granted) {
         final granted = await requestPermissions();
         if (!granted) {
           _status = RecordingStatus.error;
-          _errorMessage = _permissionStatus == RecorderPermissionStatus.permanentlyDenied
-              ? 'Permission is permanently denied. Please enable microphone and notifications in system settings.'
-              : 'Permission is required to capture audio and notify during screen recording.';
+          _errorMessage =
+              _permissionStatus == RecorderPermissionStatus.permanentlyDenied
+                  ? 'Permission is permanently denied. Please enable required permissions in system settings.'
+                  : 'Permission is required to capture audio and notify during screen recording.';
           notifyListeners();
           return false;
         }
       }
 
-      // 2. Prepare output file path in app documents / cache directory
+      // 2. Request overlay permission BEFORE starting capture so we don't jump to Settings mid-recording
+      try {
+        final hasOverlayPermission =
+            await AppOverlayManager.instance.isPermissionGranted();
+        if (!hasOverlayPermission) {
+          await AppOverlayManager.instance.requestPermission();
+        }
+      } catch (e) {
+        debugPrint('Overlay permission pre-check error: $e');
+      }
+
+      // 3. Prepare output file path in app documents directory
       final dir = await _getRecordingsDirectory();
       final timestamp = DateTime.now().millisecondsSinceEpoch;
       final fileName = 'rec_$timestamp.mp4';
       final outputPath = '${dir.path}/$fileName';
+      _activeRecordingPath = outputPath;
 
-      // 3. Trigger native recorder
+      // 4. Trigger native recorder with real settings
       final started = await recorderService.startRecording(
         outputPath: outputPath,
         showTouches: _isShowTouchesEnabled,
+        resolution: _resolution,
+        frameRate: _frameRate,
+        bitrateMbps: _bitrateMbps,
+        enableMicrophone: _isAudioEnabled,
+        enableDeviceAudio: _deviceSoundEnabled,
       );
       if (!started) {
+        _activeRecordingPath = null;
         _status = RecordingStatus.error;
         _errorMessage = 'Failed to start native screen capture.';
         notifyListeners();
         return false;
       }
 
-      // 4. Start elapsed timer
+      // 5. Start elapsed timer
       _elapsed = Duration.zero;
       _recordingStartTime = DateTime.now();
       _status = RecordingStatus.recording;
       _startTimer();
 
-      // 5. Show system overlay window outside the app
+      // 6. Show system overlay window outside the app
       try {
-        final hasOverlayPermission = await AppOverlayManager.instance.isPermissionGranted();
-        if (!hasOverlayPermission) {
-          await AppOverlayManager.instance.requestPermission();
-        }
         await AppOverlayManager.instance.showOverlay(
           height: 360,
           initialState: OverlayStateUpdate(
@@ -325,34 +455,38 @@ class RecordingProvider extends ChangeNotifier {
             isAudioEnabled: _isAudioEnabled,
             isTouchesEnabled: _isShowTouchesEnabled,
             status: 'recording',
+            markerCount: 0,
           ),
         );
         AppOverlayManager.instance.startListening((action, payload) async {
           switch (action) {
-            case 'stop':
+            case OverlayAction.stop:
               final item = await stopRecording();
               await recorderService.bringAppToForeground();
               if (item != null) {
                 lastCompletedRecording.value = item;
               }
               break;
-            case 'pause_resume':
+            case OverlayAction.pauseResume:
               await togglePause();
               break;
-            case 'toggle_mic':
+            case OverlayAction.toggleMic:
               toggleAudio(!_isAudioEnabled);
               break;
-            case 'toggle_touches':
+            case OverlayAction.toggleTouches:
               await toggleShowTouches(!_isShowTouchesEnabled);
               break;
-            case 'discard':
+            case OverlayAction.addMarker:
+              addMarker(label: payload is String ? payload : null);
+              break;
+            case OverlayAction.discard:
               await cancelRecording();
               await recorderService.bringAppToForeground();
               break;
-            case 'open_app':
+            case OverlayAction.openApp:
               await recorderService.bringAppToForeground();
               break;
-            case 'request_sync':
+            case OverlayAction.requestSync:
               _syncOverlayState();
               break;
           }
@@ -364,6 +498,7 @@ class RecordingProvider extends ChangeNotifier {
       notifyListeners();
       return true;
     } catch (e) {
+      _activeRecordingPath = null;
       _status = RecordingStatus.error;
       _errorMessage = e.toString();
       _stopTimer();
@@ -373,8 +508,12 @@ class RecordingProvider extends ChangeNotifier {
   }
 
   Future<RecordingItem?> stopRecording() async {
-    if (_status != RecordingStatus.recording && _status != RecordingStatus.paused) return null;
+    if (_status != RecordingStatus.recording &&
+        _status != RecordingStatus.paused) {
+      return null;
+    }
 
+    final accurateDuration = _computeCurrentElapsed();
     _status = RecordingStatus.finishing;
     _stopTimer();
     AppOverlayManager.instance.stopListening();
@@ -383,48 +522,17 @@ class RecordingProvider extends ChangeNotifier {
 
     try {
       final String? outputPath = await recorderService.stopRecording();
-      final duration = _elapsed;
-
       if (outputPath == null) {
+        _activeRecordingPath = null;
         _status = RecordingStatus.error;
         _errorMessage = 'Could not retrieve recording output path.';
         notifyListeners();
         return null;
       }
 
-      final file = File(outputPath);
-      int size = 0;
-      if (await file.exists()) {
-        size = await file.length();
-      }
-
-      String? thumbPath;
-      try {
-        thumbPath = await thumbnailService.generateThumbnail(outputPath);
-      } catch (e) {
-        debugPrint('Thumbnail generation error: $e');
-      }
-
-      final recording = RecordingItem(
-        id: DateTime.now().millisecondsSinceEpoch.toString(),
-        filePath: outputPath,
-        fileName: outputPath.split(Platform.pathSeparator).last,
-        createdAt: DateTime.now(),
-        duration: duration,
-        fileSizeBytes: size,
-        thumbnailPath: thumbPath,
-        trimStart: Duration.zero,
-        trimEnd: duration,
-      );
-
-      _currentRecording = recording;
-      await historyRepository.saveRecording(recording);
-
-      _status = RecordingStatus.idle;
-      _elapsed = Duration.zero;
-      notifyListeners();
-      return recording;
+      return await _finalizeCompletedFile(outputPath, accurateDuration);
     } catch (e) {
+      _activeRecordingPath = null;
       _status = RecordingStatus.error;
       _errorMessage = 'Error saving recording: $e';
       notifyListeners();
@@ -432,8 +540,98 @@ class RecordingProvider extends ChangeNotifier {
     }
   }
 
+  Future<RecordingItem> _finalizeCompletedFile(
+    String outputPath,
+    Duration duration,
+  ) async {
+    final file = File(outputPath);
+    int size = 0;
+    if (await file.exists()) {
+      size = await file.length();
+    }
+
+    String? thumbPath;
+    try {
+      thumbPath = await thumbnailService.generateThumbnail(outputPath);
+    } catch (e) {
+      debugPrint('Thumbnail generation error: $e');
+    }
+
+    final capturedMarkers = List<RecordingMarker>.from(_markers);
+    _markers.clear();
+    _activeRecordingPath = null;
+
+    final recording = RecordingItem(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      filePath: outputPath,
+      fileName: outputPath.split(Platform.pathSeparator).last,
+      createdAt: DateTime.now(),
+      duration: duration,
+      fileSizeBytes: size,
+      thumbnailPath: thumbPath,
+      trimStart: Duration.zero,
+      trimEnd: duration,
+      markers: capturedMarkers,
+      resolution: _resolution,
+      frameRate: _frameRate,
+      bitrateMbps: _bitrateMbps,
+    );
+
+    _currentRecording = recording;
+    await historyRepository.saveRecording(recording);
+
+    _status = RecordingStatus.idle;
+    _elapsed = Duration.zero;
+    notifyListeners();
+    return recording;
+  }
+
+  Future<void> _handleExternalEvent(
+    String event,
+    Map<String, dynamic>? data,
+  ) async {
+    if (event == 'onRecordingStopped') {
+      if (_status != RecordingStatus.recording &&
+          _status != RecordingStatus.paused) {
+        return;
+      }
+      final accurateDuration = _computeCurrentElapsed();
+      _status = RecordingStatus.finishing;
+      _stopTimer();
+      AppOverlayManager.instance.stopListening();
+      await AppOverlayManager.instance.closeOverlay();
+      notifyListeners();
+
+      final path = (data?['outputPath'] as String?) ?? _activeRecordingPath;
+      if (path != null && path.isNotEmpty) {
+        try {
+          final item = await _finalizeCompletedFile(path, accurateDuration);
+          lastCompletedRecording.value = item;
+        } catch (e) {
+          _status = RecordingStatus.error;
+          _errorMessage = 'Error saving stopped recording: $e';
+          notifyListeners();
+        }
+      } else {
+        _status = RecordingStatus.idle;
+        _elapsed = Duration.zero;
+        notifyListeners();
+      }
+    } else if (event == 'onRecordingError') {
+      _stopTimer();
+      AppOverlayManager.instance.stopListening();
+      await AppOverlayManager.instance.closeOverlay();
+      _status = RecordingStatus.error;
+      _errorMessage =
+          (data?['message'] as String?) ?? 'Native recording interrupted.';
+      notifyListeners();
+    }
+  }
+
   Future<void> cancelRecording() async {
     _stopTimer();
+    _markers.clear();
+    _activeRecordingPath = null;
     AppOverlayManager.instance.stopListening();
     await AppOverlayManager.instance.closeOverlay();
     await recorderService.cancelRecording();
@@ -445,9 +643,15 @@ class RecordingProvider extends ChangeNotifier {
   Future<void> discardCurrentRecording() async {
     if (_currentRecording != null) {
       try {
-        final file = File(_currentRecording!.filePath);
-        if (await file.exists()) {
-          await file.delete();
+        final isShared = await historyRepository.isFilePathShared(
+          _currentRecording!.filePath,
+          excludeId: _currentRecording!.id,
+        );
+        if (!isShared) {
+          final file = File(_currentRecording!.filePath);
+          if (await file.exists()) {
+            await file.delete();
+          }
         }
         await historyRepository.deleteRecording(_currentRecording!.id);
       } catch (e) {
@@ -480,19 +684,23 @@ class RecordingProvider extends ChangeNotifier {
         _elapsed += const Duration(seconds: 1);
       }
 
-      // Sync state with overlay window outside the app
       AppOverlayManager.instance.sendStateUpdate(
         elapsedSeconds: _elapsed.inSeconds,
         isPaused: _status == RecordingStatus.paused,
         isAudioEnabled: _isAudioEnabled,
         isTouchesEnabled: _isShowTouchesEnabled,
         status: _status.name,
+        markerCount: _markers.length,
       );
 
-      // Enforce max 5-minute duration
+      // Enforce max 5-minute duration and navigate to preview on completion (BUG M1).
       if (_elapsed >= maxDuration) {
         _elapsed = maxDuration;
-        stopRecording();
+        stopRecording().then((item) {
+          if (item != null) {
+            lastCompletedRecording.value = item;
+          }
+        });
       } else {
         notifyListeners();
       }
@@ -521,6 +729,7 @@ class RecordingProvider extends ChangeNotifier {
   @override
   void dispose() {
     _stopTimer();
+    recorderService.setExternalEventHandler(null);
     lastCompletedRecording.dispose();
     super.dispose();
   }

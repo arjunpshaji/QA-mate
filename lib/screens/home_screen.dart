@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../models/recording_item.dart';
 import '../providers/history_provider.dart';
 import '../providers/recording_provider.dart';
+import '../providers/upload_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/recording_control_pill.dart';
 import '../widgets/reel_record_button.dart';
@@ -39,7 +40,12 @@ class _HomeScreenState extends State<HomeScreen>
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        context.read<RecordingProvider>().lastCompletedRecording.addListener(_onRecordingCompletedFromOverlay);
+        context
+            .read<RecordingProvider>()
+            .lastCompletedRecording
+            .addListener(_onRecordingCompletedFromOverlay);
+        context.read<UploadProvider>().refreshServerHealth();
+        context.read<HistoryProvider>().loadHistory(recoverOrphans: true);
       }
     });
   }
@@ -252,8 +258,8 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ),
 
-              // Active Recording Overlay HUD
-              if (recordingProv.isRecording)
+              // Active Recording Overlay HUD (shown for both recording and paused states - BUG H1)
+              if (recordingProv.isRecording || recordingProv.isPaused)
                 _buildActiveRecordingOverlay(context, recordingProv),
             ],
           ),
@@ -295,47 +301,74 @@ class _HomeScreenState extends State<HomeScreen>
                   ),
                 ),
 
-                // Cloud Storage Indicator Pill
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: AppTheme.surfaceContainer,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: AppTheme.border),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.cloud_outlined,
-                        color: AppTheme.textSecondary,
-                        size: 15,
-                      ),
-                      const SizedBox(width: 6),
-                      const Text(
-                        '3.2 of 10 GB',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      // Mini Linear Progress Bar
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
-                        child: SizedBox(
-                          width: 30,
-                          height: 4,
-                          child: const LinearProgressIndicator(
-                            value: 0.32,
-                            backgroundColor: AppTheme.surfaceLight,
-                            valueColor: AlwaysStoppedAnimation(Color(0xFF6E7CF0)),
+                // Dynamic Local Storage & Cloud Health Indicator Pill (Cap #73)
+                Consumer2<HistoryProvider, UploadProvider>(
+                  builder: (context, historyProv, uploadProv, _) {
+                    final health = uploadProv.serverHealth;
+                    final Color dotColor;
+                    if (uploadProv.isCheckingHealth) {
+                      dotColor = AppTheme.textMuted;
+                    } else if (health == null) {
+                      dotColor = AppTheme.textMuted;
+                    } else if (health.canUpload) {
+                      dotColor = AppTheme.successEmerald;
+                    } else if (health.isPaused) {
+                      dotColor = AppTheme.warningAmber;
+                    } else {
+                      dotColor = AppTheme.recordRed;
+                    }
+
+                    final clipCount = historyProv.items.length;
+                    final sizeText = historyProv.formattedTotalLocalSize;
+
+                    return GestureDetector(
+                      key: const ValueKey('storage_health_pill'),
+                      onTap: () async {
+                        final status = await uploadProv.refreshServerHealth();
+                        if (!context.mounted) return;
+                        final latency = status.latencyMs != null
+                            ? ' (${status.latencyMs} ms)'
+                            : '';
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('${status.message ?? 'Checked'}$latency'),
+                            behavior: SnackBarBehavior.floating,
+                            duration: const Duration(seconds: 2),
                           ),
+                        );
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surfaceContainer,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: AppTheme.border),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: dotColor,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '$sizeText · $clipCount ${clipCount == 1 ? 'clip' : 'clips'}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               ],
             ),
@@ -352,9 +385,13 @@ class _HomeScreenState extends State<HomeScreen>
                   // Hero Dial Record Button
                   ReelRecordButton(
                     key: const ValueKey('record_button'),
-                    isRecording: provider.isRecording,
+                    isRecording: provider.isRecording || provider.isPaused,
                     onTap: () {
-                      if (provider.isRecording) {
+                      if (provider.status == RecordingStatus.preparing ||
+                          provider.status == RecordingStatus.finishing) {
+                        return;
+                      }
+                      if (provider.isRecording || provider.isPaused) {
                         _stopAndNavigate(provider);
                       } else {
                         _startCountdownAndRecord(provider);
@@ -362,7 +399,7 @@ class _HomeScreenState extends State<HomeScreen>
                     },
                   ),
 
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 14),
 
                   // Setting Shortcut Pill
                   GestureDetector(
@@ -384,12 +421,16 @@ class _HomeScreenState extends State<HomeScreen>
                             color: AppTheme.textSecondary,
                           ),
                           const SizedBox(width: 8),
-                          Text(
-                            '${provider.resolution}, ${provider.frameRate} fps, ${provider.countdownSeconds} s countdown',
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
-                              color: AppTheme.textSecondary,
+                          Flexible(
+                            child: Text(
+                              '${provider.resolution}, ${provider.frameRate} fps, ${provider.bitrateMbps} Mbps'
+                              '${provider.exceedsCloudLimitAtMaxDuration ? ' · ~${provider.maxSafeMinutesForCloud}m cloud cap' : ''}',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.textSecondary,
+                              ),
                             ),
                           ),
                         ],
@@ -397,7 +438,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                   ),
 
-                  const SizedBox(height: 28),
+                  const SizedBox(height: 22),
 
                   // Quick Toggles Row (Voice, Touches, Sound)
                   Row(

@@ -31,12 +31,15 @@ class RecordingProvider extends ChangeNotifier {
   final ScreenRecorderService recorderService;
   final RecordingHistoryRepository historyRepository;
   final ThumbnailService thumbnailService;
+  final AppOverlayManager overlayManager;
 
   RecordingProvider({
     required this.recorderService,
     required this.historyRepository,
     ThumbnailService? thumbnailService,
-  }) : thumbnailService = thumbnailService ?? AppThumbnailService() {
+    AppOverlayManager? overlayManager,
+  })  : thumbnailService = thumbnailService ?? AppThumbnailService(),
+        overlayManager = overlayManager ?? AppOverlayManager.instance {
     recorderService.setExternalEventHandler(_handleExternalEvent);
     _init();
   }
@@ -94,6 +97,9 @@ class RecordingProvider extends ChangeNotifier {
 
   bool _canWriteSettings = true;
   bool get canWriteSettings => _canWriteSettings;
+
+  bool _isOverlayActive = false;
+  bool get isOverlayActive => _isOverlayActive;
 
   final List<RecordingMarker> _markers = [];
   List<RecordingMarker> get markers => List.unmodifiable(_markers);
@@ -204,7 +210,7 @@ class RecordingProvider extends ChangeNotifier {
   }
 
   void _syncOverlayState({String? status}) {
-    AppOverlayManager.instance.sendStateUpdate(
+    overlayManager.sendStateUpdate(
       elapsedSeconds: _elapsed.inSeconds,
       isPaused: _status == RecordingStatus.paused,
       isAudioEnabled: _isAudioEnabled,
@@ -406,9 +412,9 @@ class RecordingProvider extends ChangeNotifier {
       // 2. Request overlay permission BEFORE starting capture so we don't jump to Settings mid-recording
       try {
         final hasOverlayPermission =
-            await AppOverlayManager.instance.isPermissionGranted();
+            await overlayManager.isPermissionGranted();
         if (!hasOverlayPermission) {
-          await AppOverlayManager.instance.requestPermission();
+          await overlayManager.requestPermission();
         }
       } catch (e) {
         debugPrint('Overlay permission pre-check error: $e');
@@ -445,20 +451,9 @@ class RecordingProvider extends ChangeNotifier {
       _status = RecordingStatus.recording;
       _startTimer();
 
-      // 6. Show system overlay window outside the app
+      // 6. Attach overlay action listener BEFORE showing overlay so requestSync is never missed.
       try {
-        await AppOverlayManager.instance.showOverlay(
-          height: 360,
-          initialState: OverlayStateUpdate(
-            elapsedSeconds: 0,
-            isPaused: false,
-            isAudioEnabled: _isAudioEnabled,
-            isTouchesEnabled: _isShowTouchesEnabled,
-            status: 'recording',
-            markerCount: 0,
-          ),
-        );
-        AppOverlayManager.instance.startListening((action, payload) async {
+        overlayManager.startListening((action, payload) async {
           switch (action) {
             case OverlayAction.stop:
               final item = await stopRecording();
@@ -491,7 +486,18 @@ class RecordingProvider extends ChangeNotifier {
               break;
           }
         });
+        _isOverlayActive = await overlayManager.showOverlay(
+          initialState: OverlayStateUpdate(
+            elapsedSeconds: 0,
+            isPaused: false,
+            isAudioEnabled: _isAudioEnabled,
+            isTouchesEnabled: _isShowTouchesEnabled,
+            status: 'recording',
+            markerCount: 0,
+          ),
+        );
       } catch (e) {
+        _isOverlayActive = false;
         debugPrint('Overlay setup error: $e');
       }
 
@@ -516,8 +522,10 @@ class RecordingProvider extends ChangeNotifier {
     final accurateDuration = _computeCurrentElapsed();
     _status = RecordingStatus.finishing;
     _stopTimer();
-    AppOverlayManager.instance.stopListening();
-    await AppOverlayManager.instance.closeOverlay();
+    _isOverlayActive = false;
+    _syncOverlayState(status: 'idle');
+    overlayManager.stopListening();
+    await overlayManager.closeOverlay();
     notifyListeners();
 
     try {
@@ -598,8 +606,10 @@ class RecordingProvider extends ChangeNotifier {
       final accurateDuration = _computeCurrentElapsed();
       _status = RecordingStatus.finishing;
       _stopTimer();
-      AppOverlayManager.instance.stopListening();
-      await AppOverlayManager.instance.closeOverlay();
+      _isOverlayActive = false;
+      _syncOverlayState(status: 'idle');
+      overlayManager.stopListening();
+      await overlayManager.closeOverlay();
       notifyListeners();
 
       final path = (data?['outputPath'] as String?) ?? _activeRecordingPath;
@@ -619,8 +629,10 @@ class RecordingProvider extends ChangeNotifier {
       }
     } else if (event == 'onRecordingError') {
       _stopTimer();
-      AppOverlayManager.instance.stopListening();
-      await AppOverlayManager.instance.closeOverlay();
+      _isOverlayActive = false;
+      _syncOverlayState(status: 'idle');
+      overlayManager.stopListening();
+      await overlayManager.closeOverlay();
       _status = RecordingStatus.error;
       _errorMessage =
           (data?['message'] as String?) ?? 'Native recording interrupted.';
@@ -632,8 +644,10 @@ class RecordingProvider extends ChangeNotifier {
     _stopTimer();
     _markers.clear();
     _activeRecordingPath = null;
-    AppOverlayManager.instance.stopListening();
-    await AppOverlayManager.instance.closeOverlay();
+    _isOverlayActive = false;
+    _syncOverlayState(status: 'idle');
+    overlayManager.stopListening();
+    await overlayManager.closeOverlay();
     await recorderService.cancelRecording();
     _status = RecordingStatus.idle;
     _elapsed = Duration.zero;
@@ -684,7 +698,7 @@ class RecordingProvider extends ChangeNotifier {
         _elapsed += const Duration(seconds: 1);
       }
 
-      AppOverlayManager.instance.sendStateUpdate(
+      overlayManager.sendStateUpdate(
         elapsedSeconds: _elapsed.inSeconds,
         isPaused: _status == RecordingStatus.paused,
         isAudioEnabled: _isAudioEnabled,

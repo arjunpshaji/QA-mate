@@ -11,13 +11,92 @@ import 'package:qa_mate/models/recording_item.dart';
 import 'package:qa_mate/providers/history_provider.dart';
 import 'package:qa_mate/providers/recording_provider.dart';
 import 'package:qa_mate/providers/upload_provider.dart';
+import 'package:qa_mate/screens/home_screen.dart';
 import 'package:qa_mate/screens/preview_screen.dart';
 import 'package:qa_mate/screens/share_screen.dart';
+import 'package:qa_mate/services/app_overlay_manager.dart';
 import 'package:qa_mate/services/history_repository.dart';
 import 'package:qa_mate/services/screen_recorder_service.dart';
 import 'package:qa_mate/services/thumbnail_service.dart';
 import 'package:qa_mate/services/upload_service.dart';
+import 'package:qa_mate/widgets/overlay_bubble_menu.dart';
 import 'package:qa_mate/widgets/recording_control_pill.dart';
+
+class _FakeOverlayManager implements AppOverlayManager {
+  final bool shouldShow;
+  void Function(String action, dynamic payload)? _onAction;
+  OverlayStateUpdate? _lastState;
+  int showCalls = 0;
+  int closeCalls = 0;
+
+  _FakeOverlayManager({this.shouldShow = true});
+
+  @override
+  OverlayStateUpdate? get lastStateUpdate => _lastState;
+
+  @override
+  Future<bool> isPermissionGranted() async => shouldShow;
+
+  @override
+  Future<bool> requestPermission() async => shouldShow;
+
+  @override
+  Future<bool> showOverlay({OverlayStateUpdate? initialState}) async {
+    showCalls++;
+    _lastState = initialState ?? _lastState;
+    return shouldShow;
+  }
+
+  @override
+  Future<void> closeOverlay() async {
+    closeCalls++;
+  }
+
+  @override
+  Future<void> resizeOverlay({
+    required int width,
+    required int height,
+    bool enableDrag = true,
+  }) async {}
+
+  @override
+  void sendUpdate(OverlayStateUpdate update) {
+    _lastState = update;
+  }
+
+  @override
+  void sendStateUpdate({
+    required int elapsedSeconds,
+    required bool isPaused,
+    required bool isAudioEnabled,
+    required bool isTouchesEnabled,
+    String? status,
+    int markerCount = 0,
+  }) {
+    _lastState = OverlayStateUpdate(
+      elapsedSeconds: elapsedSeconds,
+      isPaused: isPaused,
+      isAudioEnabled: isAudioEnabled,
+      isTouchesEnabled: isTouchesEnabled,
+      status: status ?? 'recording',
+      markerCount: markerCount,
+    );
+  }
+
+  @override
+  void startListening(void Function(String action, dynamic payload) onAction) {
+    _onAction = onAction;
+  }
+
+  @override
+  void stopListening() {
+    _onAction = null;
+  }
+
+  void simulateOverlayAction(String action, [dynamic payload]) {
+    _onAction?.call(action, payload);
+  }
+}
 
 class _PauseFailingRecorderService extends SimulatedScreenRecorderService {
   @override
@@ -555,6 +634,130 @@ void main() {
         find.textContaining('This share link has expired'),
         findsOneWidget,
       );
+    });
+
+    testWidgets('HomeScreen hides duplicate in-app RecordingControlPill when external overlay is active', (tester) async {
+      final repo = RecordingHistoryRepository();
+      final recorder = SimulatedScreenRecorderService();
+      final uploadService = MockUploadService();
+      final fakeOverlay = _FakeOverlayManager(shouldShow: true);
+      final recProvider = RecordingProvider(
+        recorderService: recorder,
+        historyRepository: repo,
+        overlayManager: fakeOverlay,
+      );
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<ScreenRecorderService>.value(value: recorder),
+            Provider<UploadService>.value(value: uploadService),
+            Provider<ThumbnailService>.value(value: AppThumbnailService()),
+            Provider<RecordingHistoryRepository>.value(value: repo),
+            ChangeNotifierProvider<RecordingProvider>.value(value: recProvider),
+            ChangeNotifierProvider(
+              create: (_) => UploadProvider(
+                uploadService: uploadService,
+                historyRepository: repo,
+              ),
+            ),
+            ChangeNotifierProvider(
+              create: (_) => HistoryProvider(repository: repo),
+            ),
+          ],
+          child: const MaterialApp(home: HomeScreen()),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.runAsync(() => recProvider.startRecording());
+      await tester.pump();
+
+      expect(recProvider.isRecording, isTrue);
+      expect(recProvider.isOverlayActive, isTrue);
+      // No duplicate in-app pill when external overlay pill is active
+      expect(find.byType(RecordingControlPill), findsNothing);
+      expect(
+        find.textContaining('Use the floating overlay pill'),
+        findsOneWidget,
+      );
+
+      // Simulate overlay actions across consecutive recordings
+      fakeOverlay.simulateOverlayAction(OverlayAction.addMarker);
+      expect(recProvider.markers.length, 1);
+
+      await tester.runAsync(() => recProvider.cancelRecording());
+      await tester.pump();
+      expect(recProvider.isOverlayActive, isFalse);
+
+      recProvider.dispose();
+    });
+
+    testWidgets('HomeScreen renders fallback RecordingControlPill when external overlay is unavailable', (tester) async {
+      final repo = RecordingHistoryRepository();
+      final recorder = SimulatedScreenRecorderService();
+      final uploadService = MockUploadService();
+      final fakeOverlay = _FakeOverlayManager(shouldShow: false);
+      final recProvider = RecordingProvider(
+        recorderService: recorder,
+        historyRepository: repo,
+        overlayManager: fakeOverlay,
+      );
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<ScreenRecorderService>.value(value: recorder),
+            Provider<UploadService>.value(value: uploadService),
+            Provider<ThumbnailService>.value(value: AppThumbnailService()),
+            Provider<RecordingHistoryRepository>.value(value: repo),
+            ChangeNotifierProvider<RecordingProvider>.value(value: recProvider),
+            ChangeNotifierProvider(
+              create: (_) => UploadProvider(
+                uploadService: uploadService,
+                historyRepository: repo,
+              ),
+            ),
+            ChangeNotifierProvider(
+              create: (_) => HistoryProvider(repository: repo),
+            ),
+          ],
+          child: const MaterialApp(home: HomeScreen()),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+
+      await tester.runAsync(() => recProvider.startRecording());
+      await tester.pump();
+
+      expect(recProvider.isOverlayActive, isFalse);
+      expect(find.byType(RecordingControlPill), findsOneWidget);
+
+      await tester.runAsync(() => recProvider.cancelRecording());
+      await tester.pump();
+      recProvider.dispose();
+    });
+
+    testWidgets('OverlayBubbleMenu stop spinner resets on fresh recording state update', (tester) async {
+      await tester.pumpWidget(const OverlayBubbleMenuApp());
+      await tester.pump();
+
+      // Tap Stop -> enters stopping state (spinner visible)
+      await tester.tap(find.byKey(const ValueKey('overlay_stop_btn')));
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+      // Verify expanded drawer contains Flag, App, Touches, Discard
+      await tester.tap(find.byKey(const ValueKey('overlay_expand_btn')));
+      await tester.pump();
+      expect(find.text('Touches'), findsOneWidget);
+      expect(find.text('Flag'), findsOneWidget);
+      expect(find.text('App'), findsOneWidget);
+      expect(find.text('Discard'), findsOneWidget);
+
+      // Verify safety timeout clears stopping spinner so cached engine never stays stuck
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.byType(CircularProgressIndicator), findsNothing);
     });
   });
 }

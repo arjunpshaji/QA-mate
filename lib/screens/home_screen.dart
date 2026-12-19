@@ -791,23 +791,25 @@ class _HomeScreenState extends State<HomeScreen>
               ),
             ),
 
-            // Draggable Floating Control Pill
-            Positioned(
-              left: pillPosition.dx.clamp(10.0, (screenSize.width - 275.0).clamp(10.0, screenSize.width)),
-              top: pillPosition.dy.clamp(topPadding + 10.0, (screenSize.height - bottomPadding - 140.0).clamp(topPadding + 10.0, screenSize.height)),
-              child: RecordingControlPill(
-                provider: provider,
-                onFinish: () => _stopAndNavigate(provider),
-                onCancel: () => provider.cancelRecording(),
-                onPauseResume: () => provider.togglePause(),
-                onPanUpdate: (details) {
-                  setState(() {
-                    final current = _pillOffset ?? Offset(screenSize.width - 295, topPadding + 16);
-                    _pillOffset = current + details.delta;
-                  });
-                },
+            // Only show the in-app fallback pill when the external system overlay is NOT active.
+            // This avoids rendering a duplicate floating pill inside the app.
+            if (!provider.isOverlayActive)
+              Positioned(
+                left: pillPosition.dx.clamp(10.0, (screenSize.width - 275.0).clamp(10.0, screenSize.width)),
+                top: pillPosition.dy.clamp(topPadding + 10.0, (screenSize.height - bottomPadding - 140.0).clamp(topPadding + 10.0, screenSize.height)),
+                child: RecordingControlPill(
+                  provider: provider,
+                  onFinish: () => _stopAndNavigate(provider),
+                  onCancel: () => provider.cancelRecording(),
+                  onPauseResume: () => provider.togglePause(),
+                  onPanUpdate: (details) {
+                    setState(() {
+                      final current = _pillOffset ?? Offset(screenSize.width - 295, topPadding + 16);
+                      _pillOffset = current + details.delta;
+                    });
+                  },
+                ),
               ),
-            ),
 
             // Bottom Toast Helper Banner
             Positioned(
@@ -822,17 +824,19 @@ class _HomeScreenState extends State<HomeScreen>
                   border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
                 ),
                 child: Row(
-                  children: const [
-                    Icon(
+                  children: [
+                    const Icon(
                       Icons.graphic_eq_rounded,
                       color: Color(0xFF00BA88),
                       size: 20,
                     ),
-                    SizedBox(width: 12),
+                    const SizedBox(width: 12),
                     Expanded(
                       child: Text(
-                        'Recording your voice. Taps show as ripples in the video.',
-                        style: TextStyle(
+                        provider.isOverlayActive
+                            ? 'Recording active. Use the floating overlay pill to pause, flag, or stop.'
+                            : 'Recording your voice. Taps show as ripples in the video.',
+                        style: const TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w500,
                           color: Colors.white,

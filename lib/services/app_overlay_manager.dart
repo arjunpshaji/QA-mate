@@ -10,14 +10,49 @@ class AppOverlayManager {
   static final AppOverlayManager instance = AppOverlayManager._internal();
   AppOverlayManager._internal();
 
+  /// Compact overlay dimensions in logical dp so touches outside the pill pass through to underlying apps.
+  static const int collapsedWidthDp = 252;
+  static const int collapsedHeightDp = 58;
+  static const int expandedWidthDp = 296;
+  static const int expandedHeightDp = 148;
+
+  // flutter_overlay_window 0.5.0 exposes a single-subscription StreamController.
+  // Wrap it once in a broadcast StreamController per isolate so multiple listeners
+  // or repeated start/stop cycles never throw "Stream has already been listened to".
+  static final StreamController<dynamic> _broadcastController =
+      StreamController<dynamic>.broadcast();
+  static bool _nativeListenerAttached = false;
+
+  static Stream<dynamic> get overlayEvents {
+    if (!_nativeListenerAttached) {
+      _nativeListenerAttached = true;
+      FlutterOverlayWindow.overlayListener.listen(
+        (event) => _broadcastController.add(event),
+        onError: (Object err, StackTrace st) =>
+            _broadcastController.addError(err, st),
+      );
+    }
+    return _broadcastController.stream;
+  }
+
   StreamSubscription? _listenerSubscription;
   void Function(String action, dynamic payload)? _onActionReceived;
   OverlayStateUpdate? _lastStateUpdate;
 
-  /// Returns the most recent state broadcasted to the overlay
+  /// Returns the most recent state broadcasted to the overlay.
   OverlayStateUpdate? get lastStateUpdate => _lastStateUpdate;
 
-  /// Check if the system alert window permission is granted
+  double get _devicePixelRatio {
+    try {
+      final views = PlatformDispatcher.instance.views;
+      if (views.isNotEmpty) {
+        return views.first.devicePixelRatio.clamp(1.0, 4.0);
+      }
+    } catch (_) {}
+    return 3.0;
+  }
+
+  /// Check if the system alert window permission is granted.
   Future<bool> isPermissionGranted() async {
     if (kIsWeb || !Platform.isAndroid) return false;
     try {
@@ -28,7 +63,7 @@ class AppOverlayManager {
     }
   }
 
-  /// Request SYSTEM_ALERT_WINDOW permission
+  /// Request SYSTEM_ALERT_WINDOW permission.
   Future<bool> requestPermission() async {
     if (kIsWeb || !Platform.isAndroid) return false;
     try {
@@ -40,10 +75,9 @@ class AppOverlayManager {
     }
   }
 
-  /// Show the floating system overlay window
+  /// Show the floating system overlay window.
+  /// Returns true if the external overlay window was successfully started.
   Future<bool> showOverlay({
-    int height = 360,
-    int width = WindowSize.matchParent,
     OverlayStateUpdate? initialState,
   }) async {
     if (kIsWeb || !Platform.isAndroid) return false;
@@ -51,14 +85,17 @@ class AppOverlayManager {
     try {
       final hasPermission = await isPermissionGranted();
       if (!hasPermission) {
-        final requested = await requestPermission();
-        if (!requested) return false;
+        return false;
       }
 
       final isActive = await FlutterOverlayWindow.isActive();
       if (isActive) {
-        await FlutterOverlayWindow.closeOverlay();
+        await closeOverlay();
       }
+
+      final dpr = _devicePixelRatio;
+      final initialWidthPx = (collapsedWidthDp * dpr).round();
+      final initialHeightPx = (collapsedHeightDp * dpr).round();
 
       await FlutterOverlayWindow.showOverlay(
         enableDrag: true,
@@ -66,23 +103,21 @@ class AppOverlayManager {
         overlayContent: "Screen recording active",
         flag: OverlayFlag.defaultFlag,
         visibility: NotificationVisibility.visibilityPublic,
-        positionGravity: PositionGravity.auto,
-        height: height,
-        width: width,
+        alignment: OverlayAlignment.topCenter,
+        positionGravity: PositionGravity.none,
+        height: initialHeightPx,
+        width: initialWidthPx,
       );
 
-      // Immediately set the size in dp so Android converts it with dpToPx
-      await FlutterOverlayWindow.resizeOverlay(
-        WindowSize.matchParent,
-        96,
-        true,
-      );
-
-      // Immediately sync state with newly spawned overlay isolate
-      if (initialState != null) {
-        sendUpdate(initialState);
-      } else if (_lastStateUpdate != null) {
-        sendUpdate(_lastStateUpdate!);
+      // Sync initial state immediately and once more after engine resumes.
+      final stateToSend = initialState ?? _lastStateUpdate;
+      if (stateToSend != null) {
+        sendUpdate(stateToSend);
+        Future<void>.delayed(const Duration(milliseconds: 250), () {
+          if (_lastStateUpdate != null) {
+            sendUpdate(_lastStateUpdate!);
+          }
+        });
       }
 
       return true;
@@ -92,20 +127,23 @@ class AppOverlayManager {
     }
   }
 
-  /// Close the overlay window
+  /// Close the overlay window safely without hanging if already inactive.
   Future<void> closeOverlay() async {
     if (kIsWeb || !Platform.isAndroid) return;
     try {
       final isActive = await FlutterOverlayWindow.isActive();
       if (isActive) {
-        await FlutterOverlayWindow.closeOverlay();
+        await FlutterOverlayWindow.closeOverlay().timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => false,
+        );
       }
     } catch (e) {
       debugPrint('Error closing overlay window: $e');
     }
   }
 
-  /// Resize overlay window (e.g. when menu expands/collapses)
+  /// Resize overlay window (e.g. when menu expands/collapses).
   Future<void> resizeOverlay({
     required int width,
     required int height,
@@ -119,7 +157,7 @@ class AppOverlayManager {
     }
   }
 
-  /// Broadcast a typed state update to the overlay window
+  /// Broadcast a typed state update to the overlay window.
   void sendUpdate(OverlayStateUpdate update) {
     if (kIsWeb || !Platform.isAndroid) return;
     _lastStateUpdate = update;
@@ -130,7 +168,7 @@ class AppOverlayManager {
     }
   }
 
-  /// Send recording state updates (elapsed time, audio muted, paused, etc.) to overlay
+  /// Send recording state updates (elapsed time, audio muted, paused, etc.) to overlay.
   void sendStateUpdate({
     required int elapsedSeconds,
     required bool isPaused,
@@ -150,13 +188,9 @@ class AppOverlayManager {
     sendUpdate(update);
   }
 
-  /// Start listening for actions triggered from the overlay window
-  void startListening(void Function(String action, dynamic payload) onAction) {
-    if (kIsWeb || !Platform.isAndroid) return;
-    _onActionReceived = onAction;
-
-    _listenerSubscription?.cancel();
-    _listenerSubscription = FlutterOverlayWindow.overlayListener.listen((raw) {
+  void _ensureListenerAttached() {
+    if (_listenerSubscription != null) return;
+    _listenerSubscription = overlayEvents.listen((raw) {
       try {
         if (raw == null) return;
         Map<String, dynamic> data;
@@ -170,11 +204,10 @@ class AppOverlayManager {
 
         final overlayAction = OverlayAction.fromMap(data);
         if (overlayAction.action.isNotEmpty) {
-          // If overlay requested state synchronization, respond immediately with cached state
-          if (overlayAction.action == OverlayAction.requestSync && _lastStateUpdate != null) {
+          if (overlayAction.action == OverlayAction.requestSync &&
+              _lastStateUpdate != null) {
             sendUpdate(_lastStateUpdate!);
           }
-
           _onActionReceived?.call(overlayAction.action, overlayAction.payload);
         }
       } catch (e) {
@@ -183,9 +216,14 @@ class AppOverlayManager {
     });
   }
 
+  /// Start listening for actions triggered from the overlay window.
+  void startListening(void Function(String action, dynamic payload) onAction) {
+    if (kIsWeb || !Platform.isAndroid) return;
+    _onActionReceived = onAction;
+    _ensureListenerAttached();
+  }
+
   void stopListening() {
-    _listenerSubscription?.cancel();
-    _listenerSubscription = null;
     _onActionReceived = null;
   }
 }
